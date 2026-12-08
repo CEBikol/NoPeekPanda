@@ -225,7 +225,8 @@ async fn copy_password(
             let Ok(current) = app.clipboard().read_text() else {
                 return;
             };
-            if current == copied_password.as_str() {
+            let current = Zeroizing::new(current);
+            if current.as_str() == copied_password.as_str() {
                 let _ = app.clipboard().clear();
             }
         })
@@ -264,9 +265,14 @@ async fn install_update(app: tauri::AppHandle, expected_version: String) -> Resu
                 .map_err(|error| format!("Ошибка установки: {error}"))?;
 
             #[cfg(not(target_os = "windows"))]
-            app.restart();
+            {
+                app.restart()
+            }
 
-            Ok(())
+            #[cfg(target_os = "windows")]
+            {
+                Ok(())
+            }
         }
         Ok(Some(_)) => Err("Доступная версия изменилась. Повторите проверку.".to_string()),
         Ok(None) => Err("Нет доступных обновлений".to_string()),

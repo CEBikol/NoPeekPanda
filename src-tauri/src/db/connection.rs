@@ -173,8 +173,14 @@ fn setup_encryption(
     conn.pragma_update(None, "cipher_memory_security", "ON")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
 
-    let cipher_status = conn.query_row("PRAGMA cipher_status", [], |row| row.get::<_, i32>(0))?;
-    if cipher_status != 1 {
+    let cipher_status = conn.query_row("PRAGMA cipher_status", [], |row| {
+        Ok(match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Integer(value) => value == 1,
+            rusqlite::types::ValueRef::Text(value) => value == b"1",
+            _ => false,
+        })
+    })?;
+    if !cipher_status {
         return Err(VaultError::InvalidPasswordOrCorrupted);
     }
 
@@ -246,6 +252,7 @@ fn migrate_storage(
     let temporary = temporary_path
         .to_str()
         .ok_or_else(|| VaultError::Migration("Storage path must be valid UTF-8".to_string()))?;
+    reserve_new_file(&temporary_path)?;
 
     let export_result = (|| -> Result<()> {
         legacy.execute(
@@ -273,8 +280,14 @@ fn migrate_storage(
 
     let detach_result = legacy.execute("DETACH DATABASE npp_migration", []);
     drop(legacy);
-    export_result?;
-    detach_result?;
+    if let Err(error) = export_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = detach_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(VaultError::Database(error));
+    }
 
     let migration_result = (|| -> Result<Connection> {
         #[cfg(unix)]
@@ -323,4 +336,178 @@ fn remove_interrupted_backup(path: &Path) -> Result<()> {
         fs::remove_file(backup_path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::operations;
+
+    const PASSWORD: &str = "correct horse battery staple";
+    const PLAINTEXT_PASSWORD: &str = "not-present-in-the-vault-file";
+
+    fn secret(password: &str) -> Secret<String> {
+        Secret::new(Box::new(password.to_string()))
+    }
+
+    fn create_legacy_storage(path: &Path) -> Result<()> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        setup_encryption(&connection, &secret(PASSWORD), CipherFormat::Legacy)?;
+        connection.execute_batch(
+            r#"
+            CREATE TABLE passwords (
+                id INTEGER PRIMARY KEY,
+                site TEXT NOT NULL,
+                login TEXT NOT NULL,
+                password TEXT NOT NULL
+            );
+            CREATE INDEX idx_site ON passwords(site);
+            "#,
+        )?;
+        operations::add_password(
+            &connection,
+            "legacy.example",
+            "legacy-user",
+            PLAINTEXT_PASSWORD,
+        )?;
+        verify_integrity(&connection)?;
+        Ok(())
+    }
+
+    fn contains_bytes(buffer: &[u8], needle: &[u8]) -> bool {
+        buffer.windows(needle.len()).any(|window| window == needle)
+    }
+
+    #[test]
+    fn creates_encrypted_current_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("current.db");
+        let connection = create_new_storage(&path, secret(PASSWORD))?;
+        operations::add_password(
+            &connection,
+            "example.com",
+            "user@example.com",
+            PLAINTEXT_PASSWORD,
+        )?;
+
+        assert_eq!(storage_version(&connection)?, CURRENT_STORAGE_VERSION);
+        let kdf_iter = connection.query_row("PRAGMA kdf_iter", [], |row| row.get::<_, String>(0))?;
+        assert_eq!(kdf_iter, CURRENT_KDF_ITER.to_string());
+        let secure_delete =
+            connection.query_row("PRAGMA secure_delete", [], |row| row.get::<_, u32>(0))?;
+        assert_eq!(secure_delete, 1);
+        drop(connection);
+
+        let encrypted = fs::read(&path)?;
+        assert!(!contains_bytes(&encrypted, PLAINTEXT_PASSWORD.as_bytes()));
+        assert!(!contains_bytes(&encrypted, b"user@example.com"));
+
+        let reopened = open_with_format(&path, &secret(PASSWORD), CipherFormat::Current)?;
+        let entry = operations::get_password(&reopened, 1)?;
+        assert_eq!(entry.site, "example.com");
+        assert_eq!(entry.password, PLAINTEXT_PASSWORD);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_storage_without_losing_entries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("legacy.db");
+        create_legacy_storage(&path)?;
+
+        let migrated = open_existing_storage(&path, secret(PASSWORD))?;
+        assert_eq!(storage_version(&migrated)?, CURRENT_STORAGE_VERSION);
+        let kdf_iter = migrated.query_row("PRAGMA kdf_iter", [], |row| row.get::<_, String>(0))?;
+        assert_eq!(kdf_iter, CURRENT_KDF_ITER.to_string());
+        let entry = operations::get_password(&migrated, 1)?;
+        assert_eq!(entry.site, "legacy.example");
+        assert_eq!(entry.login, "legacy-user");
+        assert_eq!(entry.password, PLAINTEXT_PASSWORD);
+        drop(migrated);
+
+        assert!(!auxiliary_path(&path, MIGRATION_SUFFIX).exists());
+        assert!(!auxiliary_path(&path, BACKUP_SUFFIX).exists());
+        let current = open_with_format(&path, &secret(PASSWORD), CipherFormat::Current)?;
+        assert_eq!(operations::list_services(&current)?.len(), 1);
+        drop(current);
+        assert!(open_with_format(&path, &secret(PASSWORD), CipherFormat::Legacy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_password_and_preserves_original() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("wrong-password.db");
+        create_legacy_storage(&path)?;
+        let original = fs::read(&path)?;
+
+        let result = open_existing_storage(&path, secret("definitely incorrect"));
+        assert!(matches!(
+            result,
+            Err(VaultError::InvalidPasswordOrCorrupted)
+        ));
+        assert_eq!(fs::read(&path)?, original);
+
+        let legacy = open_with_format(&path, &secret(PASSWORD), CipherFormat::Legacy)?;
+        assert_eq!(operations::list_services(&legacy)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_overwrite_an_existing_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("existing.db");
+        fs::write(&path, b"existing contents")?;
+
+        let result = create_new_storage(&path, secret(PASSWORD));
+        assert!(matches!(result, Err(VaultError::AlreadyExists)));
+        assert_eq!(fs::read(&path)?, b"existing contents");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_paths_outside_the_vault_directory() {
+        let directory = Path::new("/vaults");
+        for name in [
+            "../outside",
+            "/absolute/path",
+            "folder/nested",
+            "folder\\nested",
+            ".hidden",
+            "name ",
+            "CON",
+            "LPT1",
+        ] {
+            assert!(storage_path(directory, name).is_err(), "accepted {name:?}");
+        }
+
+        assert!(storage_path(directory, "Мой сейф").is_ok());
+        assert!(storage_path(directory, "vault-1_test (main)").is_ok());
+    }
+
+    #[test]
+    fn rejects_corrupted_storage() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("corrupted.db");
+        let connection = create_new_storage(&path, secret(PASSWORD))?;
+        operations::add_password(&connection, "example.com", "user", "secret")?;
+        drop(connection);
+
+        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(128))?;
+        file.write_all(&[0xA5, 0x5A, 0xFF, 0x00])?;
+        drop(file);
+
+        let result = open_existing_storage(&path, secret(PASSWORD));
+        assert!(matches!(
+            result,
+            Err(VaultError::InvalidPasswordOrCorrupted)
+        ));
+        Ok(())
+    }
 }

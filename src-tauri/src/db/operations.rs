@@ -22,9 +22,15 @@ pub struct PasswordEntry {
     pub password: String,
 }
 
+impl PasswordEntry {
+    pub fn clear(&mut self) {
+        self.password.zeroize();
+    }
+}
+
 impl Drop for PasswordEntry {
     fn drop(&mut self) {
-        self.password.zeroize();
+        self.clear();
     }
 }
 
@@ -91,4 +97,46 @@ pub fn delete_password(conn: &Connection, id: i64) -> Result<()> {
         return Err(VaultError::EntryNotFound);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn password_entry_clear_erases_the_secret_string() {
+        let mut entry = PasswordEntry {
+            id: 7,
+            site: "example.com".to_string(),
+            login: "user".to_string(),
+            password: "highly-sensitive-password".to_string(),
+        };
+
+        entry.clear();
+        assert!(entry.password.is_empty());
+        assert_eq!(entry.site, "example.com");
+        assert_eq!(entry.login, "user");
+        assert_eq!(entry.id, 7);
+    }
+
+    #[test]
+    fn zeroizing_string_supports_explicit_secret_erasure() {
+        let mut secret = Zeroizing::new("highly-sensitive-password".to_string());
+        secret.zeroize();
+        assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn passwords_may_contain_control_characters() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE passwords (id INTEGER PRIMARY KEY, site TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL);",
+        )?;
+        let password = "line one\nline two\t\u{0007}";
+        let id = add_password(&connection, "example.com", "user", password)?;
+        let entry = get_password(&connection, id)?;
+        assert_eq!(entry.password, password);
+        Ok(())
+    }
 }

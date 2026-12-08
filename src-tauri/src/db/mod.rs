@@ -114,3 +114,44 @@ pub fn create_new_vault<P: Into<PathBuf>>(
     connection::create_new_storage(&path, master_password)?;
     Ok(Vault::new(path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(password: &str) -> Secret<String> {
+        Secret::new(Box::new(password.to_string()))
+    }
+
+    #[test]
+    fn lock_closes_access_to_the_connection() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("lock.db");
+        let vault = create_new_vault(path.as_path(), secret("correct horse battery staple"))?;
+        vault.unlock(secret("correct horse battery staple"))?;
+        vault.add_password("example.com", "user", "secret")?;
+        assert_eq!(vault.list_services()?.len(), 1);
+
+        vault.lock()?;
+        assert!(matches!(vault.list_services(), Err(VaultError::Locked)));
+        assert!(matches!(vault.get_password(1), Err(VaultError::Locked)));
+
+        vault.unlock(secret("correct horse battery staple"))?;
+        assert_eq!(vault.list_services()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_vault_is_locked_and_rejects_operations() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("idle.db");
+        let vault = create_new_vault(path.as_path(), secret("correct horse battery staple"))?;
+        vault.unlock(secret("correct horse battery staple"))?;
+        vault.inner()?.last_activity = Instant::now() - IDLE_TIMEOUT;
+
+        assert!(vault.lock_if_idle()?);
+        assert!(!vault.lock_if_idle()?);
+        assert!(matches!(vault.list_services(), Err(VaultError::Locked)));
+        Ok(())
+    }
+}
