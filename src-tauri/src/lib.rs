@@ -1,10 +1,10 @@
 use anyhow::anyhow;
 use secrecy::SecretBox as Secret;
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::State;
 use tauri_plugin_updater::UpdaterExt;
-use serde::Serialize;
 
 mod db;
 //mod utils;
@@ -203,9 +203,10 @@ async fn get_password(
 
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
-    let updater = app.updater()
+    let updater = app
+        .updater()
         .map_err(|e| format!("Не удалось инициализировать обновления: {}", e))?;
-    
+
     match updater.check().await {
         Ok(Some(update)) => Ok(Some(UpdateInfo {
             version: update.version.clone(),
@@ -219,9 +220,10 @@ async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, Strin
 /// Устанавливает обновление
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
-    let updater = app.updater()
+    let updater = app
+        .updater()
         .map_err(|e| format!("Не удалось инициализировать обновления: {}", e))?;
-    
+
     match updater.check().await {
         Ok(Some(update)) => {
             update
@@ -235,10 +237,10 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
                 )
                 .await
                 .map_err(|e| format!("Ошибка установки: {}", e))?;
-            
+
             #[cfg(not(target_os = "windows"))]
             app.restart();
-            
+
             Ok(())
         }
         Ok(None) => Err("Нет доступных обновлений".to_string()),
