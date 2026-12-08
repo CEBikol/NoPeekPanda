@@ -176,7 +176,7 @@
             error = "Введите имя хранилища";
             return;
         }
-        if (newVaultPassword.length < 12) {
+        if (Array.from(newVaultPassword).length < 12) {
             error = "Мастер-пароль должен содержать не менее 12 символов";
             return;
         }

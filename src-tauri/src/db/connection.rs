@@ -29,11 +29,11 @@ pub fn storage_path(vault_dir: &Path, storage_name: &str) -> Result<PathBuf> {
     if storage_name.is_empty()
         || storage_name.len() > 128
         || storage_name.trim() != storage_name
-        || storage_name.starts_with('.')
+        || matches!(storage_name, "." | "..")
         || storage_name.ends_with(['.', ' '])
-        || !storage_name.chars().all(|character| {
-            character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.' | '(' | ')')
-        })
+        || storage_name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
     {
         return Err(VaultError::InvalidStorageName);
     }
@@ -394,7 +394,8 @@ mod tests {
         )?;
 
         assert_eq!(storage_version(&connection)?, CURRENT_STORAGE_VERSION);
-        let kdf_iter = connection.query_row("PRAGMA kdf_iter", [], |row| row.get::<_, String>(0))?;
+        let kdf_iter =
+            connection.query_row("PRAGMA kdf_iter", [], |row| row.get::<_, String>(0))?;
         assert_eq!(kdf_iter, CURRENT_KDF_ITER.to_string());
         let secure_delete =
             connection.query_row("PRAGMA secure_delete", [], |row| row.get::<_, u32>(0))?;
@@ -476,8 +477,10 @@ mod tests {
             "/absolute/path",
             "folder/nested",
             "folder\\nested",
-            ".hidden",
+            ".",
+            "..",
             "name ",
+            "C:drive",
             "CON",
             "LPT1",
         ] {
@@ -486,6 +489,28 @@ mod tests {
 
         assert!(storage_path(directory, "Мой сейф").is_ok());
         assert!(storage_path(directory, "vault-1_test (main)").is_ok());
+        assert!(storage_path(directory, ".hidden").is_ok());
+        assert!(storage_path(directory, "Old vault #1!").is_ok());
+    }
+
+    #[test]
+    fn recovers_interrupted_legacy_migration() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("interrupted.db");
+        create_legacy_storage(&path)?;
+        fs::rename(&path, auxiliary_path(&path, BACKUP_SUFFIX))?;
+        fs::write(
+            auxiliary_path(&path, MIGRATION_SUFFIX),
+            b"partial migration",
+        )?;
+
+        let migrated = open_existing_storage(&path, secret(PASSWORD))?;
+        let entry = operations::get_password(&migrated, 1)?;
+        assert_eq!(entry.password, PLAINTEXT_PASSWORD);
+        assert_eq!(storage_version(&migrated)?, CURRENT_STORAGE_VERSION);
+        assert!(!auxiliary_path(&path, MIGRATION_SUFFIX).exists());
+        assert!(!auxiliary_path(&path, BACKUP_SUFFIX).exists());
+        Ok(())
     }
 
     #[test]

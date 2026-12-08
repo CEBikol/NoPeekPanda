@@ -144,7 +144,10 @@
 
         try {
             const passwordEntry = await invoke<PasswordEntry>("get_password", { id: service.id });
-            if (viewingPasswords.get(service.id) !== request) return;
+            if (viewingPasswords.get(service.id) !== request) {
+                passwordEntry.password = "";
+                return;
+            }
 
             const timer = setTimeout(() => removeViewingPassword(service.id), 10_000);
             viewingPasswords.set(service.id, { password: passwordEntry.password, timer });

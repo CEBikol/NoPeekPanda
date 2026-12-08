@@ -128,6 +128,13 @@ mod tests {
     }
 
     #[test]
+    fn zeroize_overwrites_heap_buffer_bytes() {
+        let mut secret = Box::new([0xA5_u8; 256]);
+        secret.zeroize();
+        assert!(secret.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
     fn passwords_may_contain_control_characters() -> Result<()> {
         let connection = Connection::open_in_memory()?;
         connection.execute_batch(
