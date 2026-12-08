@@ -298,7 +298,10 @@ fn migrate_storage(
 
         let migrated = open_with_format(&temporary_path, master_password, CipherFormat::Current)?;
         drop(migrated);
-        fs::File::open(&temporary_path)?.sync_all()?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary_path)?
+            .sync_all()?;
 
         fs::rename(path, &backup_path)?;
         if let Err(error) = fs::rename(&temporary_path, path) {
