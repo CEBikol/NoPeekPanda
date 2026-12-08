@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_updater::UpdaterExt;
+use zeroize::Zeroizing;
 
 mod db;
 pub mod utils;
@@ -14,6 +16,7 @@ use utils::settings;
 
 const MIN_MASTER_PASSWORD_CHARS: usize = 12;
 const AUTO_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const CLIPBOARD_CLEAR_DELAY: Duration = Duration::from_secs(30);
 
 struct AppState {
     vault: Arc<Mutex<Option<Vault>>>,
@@ -191,6 +194,47 @@ async fn get_password(
 }
 
 #[tauri::command]
+async fn copy_password(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    let shared = state.vault.clone();
+    let clipboard_app = app.clone();
+    let copied_password =
+        tauri::async_runtime::spawn_blocking(move || -> Result<Zeroizing<String>, String> {
+            let slot = shared
+                .lock()
+                .map_err(|_| VaultError::LockUnavailable.to_string())?;
+            let vault = slot
+                .as_ref()
+                .ok_or_else(|| VaultError::Locked.to_string())?;
+            let entry = vault.get_password(id).map_err(|error| error.to_string())?;
+            clipboard_app
+                .clipboard()
+                .write_secret(entry.password.as_str())
+                .map_err(|error| error.to_string())?;
+            Ok(Zeroizing::new(entry.password.clone()))
+        })
+        .await
+        .map_err(|_| "Internal error".to_string())??;
+
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CLIPBOARD_CLEAR_DELAY).await;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let Ok(current) = app.clipboard().read_text() else {
+                return;
+            };
+            if current == copied_password.as_str() {
+                let _ = app.clipboard().clear();
+            }
+        })
+        .await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     let updater = app
         .updater()
@@ -294,6 +338,7 @@ pub fn run() -> Result<(), tauri::Error> {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let shared = app.state::<AppState>().vault.clone();
             let app_handle = app.handle().clone();
@@ -326,6 +371,7 @@ pub fn run() -> Result<(), tauri::Error> {
             install_update,
             get_os,
             get_password,
+            copy_password,
             add_password,
             delete_password
         ])

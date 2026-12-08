@@ -73,7 +73,6 @@ pub fn add_password(conn: &Connection, site: &str, login: &str, password: &str) 
         || password.len() > MAX_PASSWORD_LENGTH
         || site.chars().any(char::is_control)
         || login.chars().any(char::is_control)
-        || password.chars().any(char::is_control)
     {
         return Err(VaultError::InvalidEntry);
     }

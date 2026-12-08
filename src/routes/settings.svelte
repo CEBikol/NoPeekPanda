@@ -1,21 +1,26 @@
-<script>
-    // @ts-nocheck
-    const SearchIcon = "/icons/search.png";
-
+<script lang="ts">
     import { invoke } from "@tauri-apps/api/core";
     import { open } from "@tauri-apps/plugin-dialog";
-    import { themes, applyTheme } from "../utils/theme";
     import { onMount } from "svelte";
+    import { applyTheme, themes } from "../utils/theme.js";
 
-    // @ts-ignore
-    export let onBack;
+    interface AppSettings {
+        theme?: string;
+        vault_folder_path?: string;
+    }
 
+    interface UpdateInfo {
+        version: string;
+        body: string | null;
+    }
+
+    export let onBack: () => void | Promise<void>;
+
+    const SearchIcon = "/icons/search.png";
     let theme = "mocha";
     let vaultPath = "";
     let isLoading = false;
-
-     // Состояния обновлений
-    let updateInfo = null;
+    let updateInfo: UpdateInfo | null = null;
     let showUpdateModal = false;
     let isUpdating = false;
     let isWindows = false;
@@ -23,25 +28,27 @@
     onMount(async () => {
         await loadSettings();
         try {
-           const os = await invoke("get_os");
-           isWindows = os === "windows";
-           console.log("Определена ОС:", os);
-        }  catch (e) {
-           console.error("Ошибка определения ОС:", e);
-           isWindows = false;
+            isWindows = await invoke<string>("get_os") === "windows";
+        } catch {
+            isWindows = false;
         }
     });
+
+    function errorText(reason: unknown): string {
+        if (typeof reason === "string") return reason;
+        if (reason instanceof Error) return reason.message;
+        return String(reason);
+    }
 
     async function loadSettings() {
         try {
             isLoading = true;
-            const settings = await invoke("get_settings");
-            theme = settings.theme || "mocha";
-            vaultPath = settings.vault_folder_path || "";
-
+            const settings = await invoke<AppSettings>("get_settings");
+            theme = settings.theme ?? "mocha";
+            vaultPath = settings.vault_folder_path ?? "";
             applyTheme(theme);
-        } catch (error) {
-            console.error("Ошибка загрузки настроек:", error);
+        } catch {
+            alert("Не удалось загрузить настройки");
         } finally {
             isLoading = false;
         }
@@ -54,18 +61,14 @@
                 multiple: false,
                 title: "Выберите папку с хранилищами",
             });
-
-            if (selected) {
-                vaultPath = selected;
-            }
-        } catch (error) {
-            console.error("Ошибка выбора папки:", error);
+            if (selected) vaultPath = selected;
+        } catch {
+            alert("Не удалось открыть выбор папки");
         }
     }
 
-    // @ts-ignore
-    function handleThemeChange(event) {
-        const newTheme = event.target.value;
+    function handleThemeChange(event: Event) {
+        const newTheme = (event.currentTarget as HTMLSelectElement).value;
         theme = newTheme;
         applyTheme(newTheme);
     }
@@ -73,54 +76,45 @@
     async function saveSettings() {
         try {
             isLoading = true;
-            await invoke("update_settings", {
-                theme: theme,
-                vaultFolderPath: vaultPath,
-            });
-
-            // @ts-ignore
-            if (onBack) onBack();
-        } catch (error) {
-            console.error("Ошибка сохранения настроек:", error);
+            await invoke("update_settings", { theme, vaultFolderPath: vaultPath });
+            await onBack();
+        } catch {
+            alert("Не удалось сохранить настройки");
         } finally {
             isLoading = false;
         }
     }
 
     async function checkForUpdate() {
-    try {
-        const result = await invoke("check_update");
-        updateInfo = result; // null если обновлений нет
-        showUpdateModal = true;
-    } catch (e) {
-        alert(`Ошибка проверки: ${e.message || e}`);
+        try {
+            updateInfo = await invoke<UpdateInfo | null>("check_update");
+            showUpdateModal = true;
+        } catch (reason) {
+            alert(`Ошибка проверки: ${errorText(reason)}`);
+        }
     }
-}
 
-async function startInstall() {
-    const message = isWindows
-        ? "⚠️ После установки приложение будет ЗАКРЫТО.\nСохраните все данные!\n\nПродолжить?"
-        : "После установки приложение перезапустится.\nУбедитесь, что данные сохранены.\n\nПродолжить?";
-    
-    if (!confirm(message)) return;
+    async function startInstall() {
+        if (!updateInfo) return;
+        const message = isWindows
+            ? "После установки приложение будет закрыто. Продолжить?"
+            : "После установки приложение перезапустится. Продолжить?";
+        if (!confirm(message)) return;
 
-    isUpdating = true;
-    try {
-        await invoke("install_update");
-        // На успех: приложение закроется (Win) или перезапустится (Linux/macOS)
-        // Сюда дойдём ТОЛЬКО при ошибке
-    } catch (e) {
-        alert(`Ошибка установки: ${e.message || e}`);
-        isUpdating = false; // Разблокируем кнопку для повторной попытки
+        isUpdating = true;
+        try {
+            await invoke("install_update", { expectedVersion: updateInfo.version });
+        } catch (reason) {
+            alert(`Ошибка установки: ${errorText(reason)}`);
+            isUpdating = false;
+        }
     }
-    // При успехе состояние не сбрасываем — приложение уже закрылось/перезапустилось
-}
 
-function closeUpdateModal() {
-    showUpdateModal = false;
-    updateInfo = null;
-    isUpdating = false;
-}
+    function closeUpdateModal() {
+        if (isUpdating) return;
+        showUpdateModal = false;
+        updateInfo = null;
+    }
 </script>
 
 <div class="settings-page">
@@ -439,14 +433,5 @@ function closeUpdateModal() {
     .action-btn:active {
         transform: translateY(0);
     }
-
-    /* Иконка внутри кнопки (сохраняет реакцию на тему через .icon) */
-    .action-icon {
-        width: 20px;
-        height: 20px;
-        transition: transform 0.2s ease;
-    }
-
-    .action-btn:hover .action-icon {transform: scale(1.15)}
 
 </style>

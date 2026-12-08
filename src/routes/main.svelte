@@ -1,5 +1,6 @@
-<script>
-// @ts-nocheck
+<script lang="ts">
+    import { invoke } from "@tauri-apps/api/core";
+    import { onDestroy, onMount } from "svelte";
 
     const ShowIcon = "/icons/visible.png";
     const HideIcon = "/icons/hide.png";
@@ -8,18 +9,30 @@
     const SiteIcon = "/icons/site.png";
     const AddIcon = "/icons/add.png";
     const RefreshIcon = "/icons/refresh.png";
-    const SettingsIcon = "/icons/settings.png";
-    const OtpIcon = "/icons/otp.png"
-    const PasswordIcon = "/icons/password.png"
-    let showDeleteModal = false;
-    let serviceToDelete = null;
+    const OtpIcon = "/icons/otp.png";
+    const PasswordIcon = "/icons/password.png";
+
+    interface ServiceSummary {
+        id: number;
+        site: string;
+        login: string;
+    }
+
+    interface PasswordEntry {
+        password: string;
+    }
+
+    interface ViewingPassword {
+        loading?: boolean;
+        password?: string;
+        timer?: ReturnType<typeof setTimeout>;
+    }
 
     export let selectedFile = "";
-    export let onLogout = () => {};
-    
-    import { invoke } from "@tauri-apps/api/core";
-    import { onMount } from "svelte";
+    export let onLogout: () => void | Promise<void> = () => {};
 
+    let showDeleteModal = false;
+    let serviceToDelete: ServiceSummary | null = null;
     let error = "";
     let copied = "";
     let newSite = "";
@@ -27,49 +40,64 @@
     let newPassword = "";
     let showNewPassword = false;
     let addingPassword = false;
-    let services = [];
-    let viewingPasswords = new Map();
+    let services: ServiceSummary[] = [];
+    let viewingPasswords = new Map<number, ViewingPassword>();
     let isLoading = true;
-    
-    // Новые состояния для навигации и модальных окон
-    let activeSection = "passwords"; // 'passwords' или 'totp'
+    let activeSection: "passwords" | "totp" = "passwords";
     let showAddModal = false;
+    let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
-    // Загружаем сервисы при монтировании компонента
     onMount(async () => {
-        console.log("MainInterface mounted, loading services...");
         await loadServices();
     });
 
+    onDestroy(() => {
+        clearViewingPasswords();
+        if (copiedTimer) clearTimeout(copiedTimer);
+        newPassword = "";
+    });
+
+    function errorText(reason: unknown): string {
+        if (typeof reason === "string") return reason;
+        if (reason instanceof Error) return reason.message;
+        return String(reason);
+    }
+
+    async function handleVaultError(reason: unknown, fallback: string) {
+        if (errorText(reason).includes("Vault is locked")) {
+            await onLogout();
+            return;
+        }
+        error = fallback;
+    }
+
     async function loadServices() {
         try {
-            console.log("Загрузка сервисов...");
-            services = await invoke("list_services");
-            console.log("Сервисы загружены:", services);
+            isLoading = true;
+            services = await invoke<ServiceSummary[]>("list_services");
             error = "";
-            isLoading = false;
-        } catch (e) {
-            console.error("Ошибка загрузки сервисов:", e);
-            error = "Не удалось загрузить список сервисов";
+        } catch (reason) {
+            await handleVaultError(reason, "Не удалось загрузить список сервисов");
+        } finally {
             isLoading = false;
         }
     }
 
-    async function copySite(site) {
-        await copyToClipboard(site, 'Сайт');
+    async function copySite(site: string) {
+        await copyToClipboard(site, "Сайт");
     }
 
-    async function copyLogin(login) {
-        await copyToClipboard(login, 'Логин');
+    async function copyLogin(login: string) {
+        await copyToClipboard(login, "Логин");
     }
 
-    function isLongText(text) {
+    function isLongText(text: string) {
         return text.length > 20;
     }
 
-    function switchSection(section) {
-        if (section === 'totp') {
-            alert('Функция TOTP ещё не реализована');
+    function switchSection(section: "passwords" | "totp") {
+        if (section === "totp") {
+            alert("Функция TOTP ещё не реализована");
             return;
         }
         activeSection = section;
@@ -81,135 +109,114 @@
 
     function closeAddModal() {
         showAddModal = false;
-        // Сбрасываем форму
         newSite = "";
         newLogin = "";
         newPassword = "";
         showNewPassword = false;
     }
 
-    async function handlePasswordView(service) {
+    function removeViewingPassword(id: number) {
+        const entry = viewingPasswords.get(id);
+        if (entry?.timer) clearTimeout(entry.timer);
+        if (entry?.password) entry.password = "";
+        viewingPasswords.delete(id);
+        viewingPasswords = new Map(viewingPasswords);
+    }
+
+    function clearViewingPasswords() {
+        for (const entry of viewingPasswords.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+            if (entry.password) entry.password = "";
+        }
+        viewingPasswords.clear();
+        viewingPasswords = new Map();
+    }
+
+    async function handlePasswordView(service: ServiceSummary) {
+        if (viewingPasswords.has(service.id)) {
+            removeViewingPassword(service.id);
+            return;
+        }
+
+        const request: ViewingPassword = { loading: true };
+        viewingPasswords.set(service.id, request);
+        viewingPasswords = new Map(viewingPasswords);
+
         try {
-            // Если пароль уже показывается, скрываем его
-            if (viewingPasswords.has(service.id)) {
-                const { timer } = viewingPasswords.get(service.id);
-                clearTimeout(timer);
-                viewingPasswords.delete(service.id);
-                viewingPasswords = new Map(viewingPasswords);
-                return;
-            }
-            
-            viewingPasswords.set(service.id, { loading: true });
+            const passwordEntry = await invoke<PasswordEntry>("get_password", { id: service.id });
+            if (viewingPasswords.get(service.id) !== request) return;
+
+            const timer = setTimeout(() => removeViewingPassword(service.id), 10_000);
+            viewingPasswords.set(service.id, { password: passwordEntry.password, timer });
+            passwordEntry.password = "";
             viewingPasswords = new Map(viewingPasswords);
-            
-            const passwordEntry = await invoke("get_password", { id: service.id });
-            
-            const timer = setTimeout(() => {
-                viewingPasswords.delete(service.id);
-                viewingPasswords = new Map(viewingPasswords);
-            }, 10000);
-            
-            viewingPasswords.set(service.id, {
-                password: passwordEntry.password,
-                timer: timer
-            });
-            
-            viewingPasswords = new Map(viewingPasswords);
-        } catch (e) {
-            error = "Не удалось получить пароль";
-            console.error("Ошибка получения пароля:", e);
-            viewingPasswords.delete(service.id);
-            viewingPasswords = new Map(viewingPasswords);
+        } catch (reason) {
+            removeViewingPassword(service.id);
+            await handleVaultError(reason, "Не удалось получить пароль");
         }
     }
 
-    async function copyToClipboard(text, type = '') {
+    async function copyToClipboard(text: string, type = "") {
         try {
             await navigator.clipboard.writeText(text);
-            if (type) {
-                copied = `${type} скопирован в буфер обмена`;
-            } else {
-                copied = 'Текст скопирован в буфер обмена';
-            }
-            setTimeout(() => copied = '', 3000);
-        } catch (e) {
+            copied = type ? `${type} скопирован в буфер обмена` : "Текст скопирован";
+            if (copiedTimer) clearTimeout(copiedTimer);
+            copiedTimer = setTimeout(() => copied = "", 3_000);
+        } catch {
             error = "Ошибка копирования в буфер обмена";
-            console.error("Ошибка копирования:", e);
         }
     }
 
-    async function copyPasswordDirect(service) {
+    async function copyPasswordDirect(service: ServiceSummary) {
         try {
-            // Получаем пароль напрямую без отображения в UI
-            const passwordEntry = await invoke("get_password", { id: service.id });
-            
-            // Копируем в буфер обмена
-            await copyToClipboard(passwordEntry.password, 'Пароль');
-            
-            // Очищаем пароль из памяти сразу после использования
-            passwordEntry.password = '';
-        } catch (e) {
-            error = "Не удалось скопировать пароль";
-            console.error("Ошибка безопасного копирования:", e);
+            await invoke("copy_password", { id: service.id });
+            copied = "Пароль скопирован; буфер будет очищен через 30 секунд";
+            if (copiedTimer) clearTimeout(copiedTimer);
+            copiedTimer = setTimeout(() => copied = "", 3_000);
+        } catch (reason) {
+            await handleVaultError(reason, "Не удалось скопировать пароль");
         }
     }
 
     async function addNewPassword() {
-        if (!newSite || !newLogin || !newPassword) {
+        const site = newSite.trim();
+        const login = newLogin.trim();
+        if (!site || !login || !newPassword) {
             error = "Все поля должны быть заполнены";
             return;
         }
 
         try {
             addingPassword = true;
-            
-            await invoke("add_password", {
-                site: newSite,
-                login: newLogin,
-                password: newPassword
-            });
-            
-            // Немедленно очищаем пароль из памяти
+            await invoke("add_password", { site, login, password: newPassword });
             newPassword = "";
             showNewPassword = false;
-            
-            // Обновляем список сервисов
             await loadServices();
-            
-            // Закрываем модальное окно
             closeAddModal();
-            error = "";
-        } catch (e) {
-            error = "Не удалось добавить пароль";
-            console.error("Ошибка добавления пароля:", e);
+        } catch (reason) {
+            await handleVaultError(reason, "Не удалось добавить пароль");
         } finally {
             addingPassword = false;
         }
     }
 
-    function deleteService(service) {
+    function deleteService(service: ServiceSummary) {
         serviceToDelete = service;
         showDeleteModal = true;
     }
 
     async function confirmDelete() {
-        if (!serviceToDelete) return;
-        
+        const service = serviceToDelete;
+        if (!service) return;
+
         try {
-            await invoke("delete_password", { id: serviceToDelete.id });
-            services = services.filter(s => s.id !== serviceToDelete.id);
-            
-            if (viewingPasswords.has(serviceToDelete.id)) {
-                const { timer } = viewingPasswords.get(serviceToDelete.id);
-                clearTimeout(timer);
-                viewingPasswords.delete(serviceToDelete.id);
-            }
-            
+            await invoke("delete_password", { id: service.id });
+            services = services.filter((entry) => entry.id !== service.id);
+            removeViewingPassword(service.id);
             error = "";
             closeDeleteModal();
-        } catch (e) {
-            error = "Не удалось удалить пароль";
-            console.error("Ошибка удаления пароля:", e);
+        } catch (reason) {
+            await handleVaultError(reason, "Не удалось удалить пароль");
         }
     }
 
@@ -360,10 +367,10 @@
                                 <div class="password-row">
                                     <div class="password-display">
                                         {#if viewingPasswords.has(service.id)}
-                                            {#if viewingPasswords.get(service.id).loading}
+                                            {#if viewingPasswords.get(service.id)?.loading}
                                                 <div class="spinner small-spinner"></div>
                                             {:else}
-                                                <span class="password-text">{viewingPasswords.get(service.id).password}</span>
+                                                <span class="password-text">{viewingPasswords.get(service.id)?.password}</span>
                                             {/if}
                                         {:else}
                                             <span class="password-masked">••••••••••</span>
@@ -430,6 +437,7 @@
                             type="text" 
                             bind:value={newSite}
                             placeholder="example.com"
+                            maxlength="512"
                             class="input-field"
                         />
                     </div>
@@ -442,6 +450,7 @@
                         type="text" 
                         bind:value={newLogin}
                         placeholder="username@example.com"
+                        maxlength="1024"
                         class="input-field"
                     />
                 </div>
@@ -454,6 +463,8 @@
                             type={showNewPassword ? "text" : "password"} 
                             bind:value={newPassword}
                             placeholder="••••••••••••••••"
+                            autocomplete="new-password"
+                            maxlength="65536"
                             class="input-field"
                         />
                         <button 
@@ -1345,13 +1356,6 @@
 
         .nav-item-active .nav-icon {
             filter: brightness(1);
-        }
-
-        .empty-section-icon {
-            width: 64px;
-            height: 64px;
-            object-fit: contain;
-            opacity: 0.5;
         }
 
         .nav-item {

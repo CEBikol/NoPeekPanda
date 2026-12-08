@@ -1,5 +1,11 @@
-<script>
-    // @ts-nocheck
+<script lang="ts">
+    import { invoke } from "@tauri-apps/api/core";
+    import { listen } from "@tauri-apps/api/event";
+    import { openUrl } from "@tauri-apps/plugin-opener";
+    import { onDestroy, onMount } from "svelte";
+    import { loadTheme } from "../utils/theme.js";
+    import MainInterface from "./main.svelte";
+    import Settings from "./settings.svelte";
 
     const ShowIcon = "/icons/visible.png";
     const HideIcon = "/icons/hide.png";
@@ -9,84 +15,71 @@
     const TauriIcon = "/icons/tauri-logo.png";
     const CatppuccinIcon = "/icons/catppuccin-logo.png";
     const RustIcon = "/icons/rust-logo.png";
-    const FlutIcon = "/icons/flaticon.png"
-    const ArrowDownIcon = "/icons/arrow-down-sign.png"
+    const FlutIcon = "/icons/flaticon.png";
+    const ArrowDownIcon = "/icons/arrow-down-sign.png";
 
-    import { invoke } from "@tauri-apps/api/core";
-    import { onMount } from "svelte";
-    import { loadTheme } from "../utils/theme.js";
-    import { openUrl } from "@tauri-apps/plugin-opener";
+    type View = "login" | "settings" | "main";
 
-    import Settings from "./settings.svelte";
-    import MainInterface from "./main.svelte";
-
-    let currentView = "login";
-    let vaultFiles = [];
+    let currentView: View = "login";
+    let vaultFiles: string[] = [];
     let selectedFile = "";
     let error = "";
     let password = "";
     let showPassword = false;
     let isLoading = false;
     let vaultPath = "";
-    let isVaultOpen = false;
-    // Состояние модального окна создания хранилища
     let showCreateVaultModal = false;
     let newVaultName = "";
     let newVaultPassword = "";
     let showNewVaultPassword = false;
     let isCreatingVault = false;
+    let unlistenVaultLocked: (() => void) | undefined;
 
-    let vaultFolderExists = false;
-
-    $: hasVaultPath = vaultPath !== "";
-    
-    $: if (hasVaultPath) {
-        checkVaultFolder();
-    }
+    $: hasVaultPath = vaultPath.trim() !== "";
 
     onMount(async () => {
         loadTheme();
         await loadAppSettings();
-        await checkVaultFolder();
         await loadVaultFiles();
+        unlistenVaultLocked = await listen("vault-locked", handleVaultLocked);
     });
+
+    onDestroy(() => {
+        unlistenVaultLocked?.();
+        password = "";
+        newVaultPassword = "";
+    });
+
+    function errorText(reason: unknown): string {
+        if (typeof reason === "string") return reason;
+        if (reason instanceof Error) return reason.message;
+        return String(reason);
+    }
+
+    function handleVaultLocked() {
+        password = "";
+        showPassword = false;
+        currentView = "login";
+        error = "Хранилище заблокировано после периода бездействия";
+    }
 
     async function loadAppSettings() {
         try {
-            const settings = await invoke("get_settings");
-            vaultPath = settings.vault_folder_path || "";
-            
-            if (hasVaultPath) {
-                await checkVaultFolder();
-            } else {
-              error= "Не задан путь до папки"
-            }
-        } catch (e) {
-            // @ts-ignore
-            error = ("Ошибка загрузки настроек:", e);
+            const settings = await invoke<{ vault_folder_path?: string }>("get_settings");
+            vaultPath = settings.vault_folder_path ?? "";
+            error = hasVaultPath ? "" : "Выберите папку для хранилищ в настройках";
+        } catch {
+            error = "Ошибка загрузки настроек";
             vaultPath = "";
-            vaultFolderExists = false;
         }
     }
 
-    async function checkVaultFolder() {
-        try {
-            vaultFolderExists = await invoke("check_directory_exists", { path: vaultPath });
-            if (!vaultFolderExists) {
-                await invoke("create_directory", { path: vaultPath });
-                vaultFolderExists = true;
-            }
-        } catch (e) {
-            console.error("Ошибка проверки/создания папки:", e);
-            vaultFolderExists = false;
-        }
-    }
     async function loadVaultFiles() {
         try {
             isLoading = true;
-            vaultFiles = await invoke("populate_list");
+            vaultFiles = await invoke<string[]>("populate_list");
             error = "";
-        } catch (e) {
+        } catch {
             error = "Не удалось загрузить список хранилищ";
             vaultFiles = [];
         } finally {
@@ -108,12 +101,11 @@
         currentView = "login";
     }
 
-   async function handleLogin() {
+    async function handleLogin() {
         if (!selectedFile) {
             error = "Пожалуйста, выберите хранилище";
             return;
         }
-        
         if (!password) {
             error = "Пожалуйста, введите пароль";
             return;
@@ -121,31 +113,23 @@
 
         try {
             isLoading = true;
-            
-            // Формируем полный путь к хранилищу
-            const fullPath = `${vaultPath}/${selectedFile}.db`;
-            
             await invoke("open_vault", {
-                path: fullPath,
-                masterPassword: password
+                storageName: selectedFile,
+                masterPassword: password,
             });
-            
-            // Немедленно очищаем пароль из памяти
             password = "";
             showPassword = false;
-            
-            isVaultOpen = true;
             currentView = "main";
             error = "";
-            
-            console.log("Успешный вход, переключаемся на main view");
-            
-        } catch (e) {
-            console.error("Ошибка входа:", e);
-            if (e.includes("Invalid master password")) {
-                error = "Неверный пароль. Попробуйте еще раз.";
-            } else if (e.includes("Storage not found")) {
+        } catch (reason) {
+            const message = errorText(reason);
+            if (message.includes("Invalid master password")) {
+                error = "Неверный пароль или повреждённое хранилище";
+            } else if (message.includes("Storage not found")) {
                 error = "Хранилище не найдено. Обновите список.";
+                await loadVaultFiles();
+            } else if (message.includes("Vault directory is not configured")) {
+                error = "Выберите папку для хранилищ в настройках";
             } else {
                 error = "Ошибка входа. Проверьте данные.";
             }
@@ -153,87 +137,91 @@
             isLoading = false;
         }
     }
-    
+
     async function handleLogout() {
         try {
             await invoke("close_vault");
-        } catch (e) {
-            console.error("Ошибка закрытия хранилища:", e);
+        } catch {
+            error = "Сессия сброшена локально";
         } finally {
-            isVaultOpen = false;
             currentView = "login";
             password = "";
+            showPassword = false;
         }
     }
 
     function openCreateVaultModal() {
-    if (!hasVaultPath) return;
-    showCreateVaultModal = true;
-    newVaultName = "";
-    newVaultPassword = "";
-    showNewVaultPassword = false;
-    error = "";
-}
-
-function closeCreateVaultModal() {
-    showCreateVaultModal = false;
-    newVaultName = "";
-    newVaultPassword = "";
-    showNewVaultPassword = false;
-    error = "";
-}
-
-async function handleCreateVault() {
-    if (!newVaultName.trim()) {
-        error = "Введите имя хранилища";
-        return;
-    }
-    if (!newVaultPassword) {
-        error = "Введите пароль";
-        return;
-    }
-
-    try {
-        isCreatingVault = true;
-        await invoke("create_vault", {
-            storageName: newVaultName.trim(),
-            password: newVaultPassword
-        });
-
-        await loadVaultFiles();
-        selectedFile = newVaultName.trim();
-        closeCreateVaultModal();
-        error = "";
-    } catch (e) {
-        console.error("Ошибка создания хранилища:", e);
-        if (e.includes("Storage with this name already exists")) {
-            error = "Хранилище с таким именем уже существует";
-        } else {
-            error = "Не удалось создать хранилище";
+        if (!hasVaultPath) {
+            error = "Сначала выберите папку для хранилищ";
+            return;
         }
-    } finally {
-        isCreatingVault = false;
+        showCreateVaultModal = true;
+        newVaultName = "";
+        newVaultPassword = "";
+        showNewVaultPassword = false;
+        error = "";
     }
-}
 
-function toggleNewVaultPasswordVisibility() {
-    showNewVaultPassword = !showNewVaultPassword;
-}
+    function closeCreateVaultModal() {
+        showCreateVaultModal = false;
+        newVaultName = "";
+        newVaultPassword = "";
+        showNewVaultPassword = false;
+        error = "";
+    }
+
+    async function handleCreateVault() {
+        const storageName = newVaultName.trim();
+        if (!storageName) {
+            error = "Введите имя хранилища";
+            return;
+        }
+        if (newVaultPassword.length < 12) {
+            error = "Мастер-пароль должен содержать не менее 12 символов";
+            return;
+        }
+
+        try {
+            isCreatingVault = true;
+            await invoke("create_vault", {
+                storageName,
+                password: newVaultPassword,
+            });
+            await loadVaultFiles();
+            selectedFile = storageName;
+            closeCreateVaultModal();
+        } catch (reason) {
+            const message = errorText(reason);
+            if (message.includes("Storage with this name already exists")) {
+                error = "Хранилище с таким именем уже существует";
+            } else if (message.includes("Invalid storage name")) {
+                error = "Имя содержит недопустимые символы или зарезервировано системой";
+            } else {
+                error = "Не удалось создать хранилище";
+            }
+        } finally {
+            isCreatingVault = false;
+        }
+    }
+
+    function toggleNewVaultPasswordVisibility() {
+        showNewVaultPassword = !showNewVaultPassword;
+    }
 
     function openTauriWebsite() {
-        openUrl("https://tauri.app/");
+        void openUrl("https://tauri.app/");
     }
 
     function openCatppuccinWebsite() {
-        openUrl("https://catppuccin.com/");
+        void openUrl("https://catppuccin.com/");
     }
 
     function openRustWebsite() {
-        openUrl("https://www.rust-lang.org/");
+        void openUrl("https://www.rust-lang.org/");
     }
 
     function openFlutIconWebsite() {
-        openUrl("https://www.flaticon.com/")
+        void openUrl("https://www.flaticon.com/");
     }
 </script>
 
@@ -314,6 +302,8 @@ function toggleNewVaultPasswordVisibility() {
                         type={showPassword ? "text" : "password"}
                         bind:value={password}
                         placeholder="Введите пароль"
+                        autocomplete="current-password"
+                        disabled={isLoading}
                         class="input-field"
                         on:keypress={(e) => e.key === "Enter" && handleLogin()}
                     />
@@ -341,7 +331,9 @@ function toggleNewVaultPasswordVisibility() {
                     </button>
                 </div>
             </div>
-            <button on:click={handleLogin} class="action-btn">Войти</button>
+            <button on:click={handleLogin} class="action-btn" disabled={isLoading}>
+                {isLoading ? "Открытие..." : "Войти"}
+            </button>
         </div>
         <div class="logos-container">
             <div class="logos">
@@ -363,7 +355,7 @@ function toggleNewVaultPasswordVisibility() {
     {:else if currentView === "settings"}
         <Settings onBack={closeSettings} />
     {:else if currentView === "main"}
-        <MainInterface {selectedFile} {password} onLogout={handleLogout} />
+        <MainInterface {selectedFile} onLogout={handleLogout} />
     {/if}
 
     {#if showCreateVaultModal}
@@ -384,6 +376,7 @@ function toggleNewVaultPasswordVisibility() {
                             type="text"
                             bind:value={newVaultName}
                             placeholder="Моё главное хранилище"
+                            maxlength="128"
                             class="input-field"
                         />
                     </div>
@@ -395,7 +388,10 @@ function toggleNewVaultPasswordVisibility() {
                                 id="new-vault-password"
                                 type={showNewVaultPassword ? "text" : "password"}
                                 bind:value={newVaultPassword}
-                                placeholder="••••••••••••••••"
+                                placeholder="Не менее 12 символов"
+                                autocomplete="new-password"
+                                minlength="12"
+                                maxlength="1024"
                                 class="input-field"
                             />
                             <button 
