@@ -125,8 +125,17 @@ export const themes = {
   },
 };
 
+/** @typedef {keyof typeof themes} ThemeName */
+
+/** @param {string} value @returns {value is ThemeName} */
+function isThemeName(value) {
+  return Object.hasOwn(themes, value);
+}
+
+/** @param {string} themeName */
 export function applyTheme(themeName) {
-  const theme = themes[themeName] || themes.mocha;
+  const selectedTheme = isThemeName(themeName) ? themeName : "mocha";
+  const theme = themes[selectedTheme];
 
   for (const [colorName, colorValue] of Object.entries(theme.colors)) {
     document.documentElement.style.setProperty(
@@ -135,16 +144,16 @@ export function applyTheme(themeName) {
     );
   }
 
-  document.documentElement.setAttribute("data-theme", themeName);
+  document.documentElement.setAttribute("data-theme", selectedTheme);
 
-  localStorage.setItem("selectedTheme", themeName);
+  localStorage.setItem("selectedTheme", selectedTheme);
 }
 
 // Загрузка темы из настроек при запуске приложения
 export function loadTheme() {
   // Сначала пробуем загрузить из localStorage для быстрой загрузки
   const savedTheme = localStorage.getItem("selectedTheme");
-  if (savedTheme && themes[savedTheme]) {
+  if (savedTheme && isThemeName(savedTheme)) {
     applyTheme(savedTheme);
     return savedTheme;
   }
