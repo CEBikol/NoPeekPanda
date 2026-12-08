@@ -50,19 +50,14 @@ async fn update_settings(theme: String, vault_folder_path: String) -> Result<(),
 async fn create_vault(storage_name: String, password: String) -> Result<(), String> {
     let password = Secret::new(Box::new(password));
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
         let settings =
             settings::AppSettings::load().map_err(|_| anyhow!("Failed to load settings"))?;
 
         let vault_dir = PathBuf::from(&settings.vault_folder_path);
-        let storage_path = vault_dir.join(format!("{storage_name}.db"));
+        let storage_path = db::storage_path(&vault_dir, &storage_name).map_err(|e| anyhow!(e))?;
 
-        if db::vault_exists(&storage_path) {
-            return Err(anyhow!("Storage already exists"));
-        }
-
-        db::create_new_vault(storage_path, password)
-            .map_err(|e| anyhow!("Failed to create vault: {}", e))?;
+        db::create_new_vault(storage_path, password).map_err(|e| anyhow!(e))?;
 
         Ok(())
     })
@@ -93,7 +88,7 @@ async fn populate_list() -> Result<Vec<String>, String> {
             .filter_map(|entry| {
                 let entry = entry.ok()?;
                 let path = entry.path();
-                if path.is_file() && path.extension().map_or(false, |ext| ext == "db") {
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "db") {
                     path.file_name()
                         .and_then(|s| s.to_str())
                         .map(|s| s.trim_end_matches(".db").to_string())
@@ -130,8 +125,15 @@ async fn open_vault(
 
 /// Закрывает сессию и блокирует хранилище
 #[tauri::command]
-async fn close_vault(state: State<'_, AppState>) -> Result<(), ()> {
-    *state.vault.lock().unwrap() = None;
+async fn close_vault(state: State<'_, AppState>) -> Result<(), String> {
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "Storage lock is unavailable".to_string())?
+        .take();
+    if let Some(vault) = vault {
+        vault.lock().map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -154,7 +156,7 @@ async fn add_password(
     login: String,
     password: String,
     state: State<'_, AppState>,
-) -> Result<u64, String> {
+) -> Result<i64, String> {
     let vault = state.vault.lock().unwrap();
 
     match vault.as_ref() {
@@ -167,7 +169,7 @@ async fn add_password(
 
 /// Удаляет запись
 #[tauri::command]
-async fn delete_password(state: State<'_, AppState>, id: u64) -> Result<(), String> {
+async fn delete_password(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let vault = state.vault.lock().unwrap();
 
     match vault.as_ref() {
@@ -180,7 +182,7 @@ async fn delete_password(state: State<'_, AppState>, id: u64) -> Result<(), Stri
 #[tauri::command]
 async fn get_password(
     state: State<'_, AppState>,
-    id: u64,
+    id: i64,
 ) -> Result<db::operations::PasswordEntry, String> {
     let vault = state.vault.lock().unwrap();
 
@@ -189,18 +191,6 @@ async fn get_password(
         None => Err("Хранилище не открыто".to_string()),
     }
 }
-/// Проверяет существование директории
-// #[tauri::command]
-// async fn check_directory_exists(path: String) -> Result<bool, String> {
-//     Ok(std::path::Path::new(&path).exists())
-// }
-
-/// Создает директорию
-// #[tauri::command]
-// async fn create_directory(path: String) -> Result<(), String> {
-//     std::fs::create_dir_all(&path).map_err(|e| format!("Не удалось создать директорию: {}", e))
-// }
-
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     let updater = app
