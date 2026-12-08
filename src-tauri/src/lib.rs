@@ -1,155 +1,169 @@
-use anyhow::anyhow;
+use db::{Vault, VaultError};
 use secrecy::SecretBox as Secret;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use std::time::Duration;
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 mod db;
-//mod utils;
-use utils::settings;
 pub mod utils;
 
-use db::Vault;
+use utils::settings;
 
-// Состояние, которое будет храниться в Tauri
+const MIN_MASTER_PASSWORD_CHARS: usize = 12;
+const AUTO_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
 struct AppState {
     vault: Arc<Mutex<Option<Vault>>>,
 }
+
+type SharedVault = Arc<Mutex<Option<Vault>>>;
 
 #[derive(Serialize)]
 struct UpdateInfo {
     version: String,
     body: Option<String>,
 }
-/// Загружает текущие настройки приложения
+
 #[tauri::command]
 async fn get_settings() -> Result<settings::AppSettings, String> {
     settings::AppSettings::load().map_err(|_| "Failed to load settings".to_string())
 }
 
-/// Обновляет настройки приложения
 #[tauri::command]
 async fn update_settings(theme: String, vault_folder_path: String) -> Result<(), String> {
+    if !matches!(theme.as_str(), "latte" | "frappe" | "macchiato" | "mocha") {
+        return Err("Invalid theme".to_string());
+    }
+
     let mut settings =
         settings::AppSettings::load().map_err(|_| "Failed to load settings".to_string())?;
-
     settings.theme = theme;
     settings.vault_folder_path = vault_folder_path;
-
     settings
         .save()
-        .map_err(|_| "Failed to save settings".to_string())?;
-
-    Ok(())
+        .map_err(|_| "Failed to save settings".to_string())
 }
 
-/// Создаёт новое зашифрованное хранилище
 #[tauri::command]
 async fn create_vault(storage_name: String, password: String) -> Result<(), String> {
+    validate_new_master_password(&password)?;
     let password = Secret::new(Box::new(password));
 
-    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let settings =
-            settings::AppSettings::load().map_err(|_| anyhow!("Failed to load settings"))?;
+            settings::AppSettings::load().map_err(|_| "Failed to load settings".to_string())?;
+        if settings.vault_folder_path.is_empty() {
+            return Err("Vault directory is not configured".to_string());
+        }
 
         let vault_dir = PathBuf::from(&settings.vault_folder_path);
-        let storage_path = db::storage_path(&vault_dir, &storage_name).map_err(|e| anyhow!(e))?;
-
-        db::create_new_vault(storage_path, password).map_err(|e| anyhow!(e))?;
-
-        Ok(())
+        let storage_path =
+            db::storage_path(&vault_dir, &storage_name).map_err(|error| error.to_string())?;
+        db::create_new_vault(storage_path, password)
+            .map(|_| ())
+            .map_err(|error| match error {
+                VaultError::AlreadyExists => "Storage with this name already exists".to_string(),
+                _ => error.to_string(),
+            })
     })
     .await
     .map_err(|_| "Internal error".to_string())?
-    .map_err(|e| {
-        if e.to_string().contains("Storage already exists") {
-            "Storage with this name already exists".to_string()
-        } else {
-            "Failed to create storage".to_string()
-        }
-    })
 }
 
-/// Возвращает список доступных хранилищ
 #[tauri::command]
 async fn populate_list() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(|| -> Result<Vec<String>, String> {
         let settings =
             settings::AppSettings::load().map_err(|_| "Failed to load settings".to_string())?;
+        if settings.vault_folder_path.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let vault_dir = PathBuf::from(&settings.vault_folder_path);
         std::fs::create_dir_all(&vault_dir)
             .map_err(|_| "Failed to create vault directory".to_string())?;
 
-        let storages: Vec<String> = std::fs::read_dir(&vault_dir)
+        let mut storages: Vec<String> = std::fs::read_dir(&vault_dir)
             .map_err(|_| "Failed to read vault directory".to_string())?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
+
                 let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "db") {
+                if path.extension().is_some_and(|extension| extension == "db") {
                     path.file_name()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.trim_end_matches(".db").to_string())
+                        .and_then(|name| name.to_str())
+                        .map(|name| name.trim_end_matches(".db").to_string())
                 } else {
                     None
                 }
             })
             .collect();
-
+        storages.sort_unstable();
         Ok(storages)
     })
     .await
     .map_err(|_| "Internal error".to_string())?
 }
 
-/// Открыть хранилище
 #[tauri::command]
 async fn open_vault(
-    path: String,
+    storage_name: String,
     master_password: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let vault = db::Vault::new(path);
+    if master_password.is_empty() {
+        return Err("Invalid master password or corrupted storage".to_string());
+    }
 
-    vault
-        .unlock(Secret::new(Box::new(master_password)))
-        .map_err(|e| e.to_string())?;
+    let master_password = Secret::new(Box::new(master_password));
+    let shared = state.vault.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let settings =
+            settings::AppSettings::load().map_err(|_| "Failed to load settings".to_string())?;
+        if settings.vault_folder_path.is_empty() {
+            return Err("Vault directory is not configured".to_string());
+        }
 
-    // Сохраняем vault в состоянии
-    *state.vault.lock().unwrap() = Some(vault);
-
-    Ok(())
+        let vault_dir = PathBuf::from(&settings.vault_folder_path);
+        let storage_path =
+            db::storage_path(&vault_dir, &storage_name).map_err(|error| error.to_string())?;
+        let mut slot = shared
+            .lock()
+            .map_err(|_| VaultError::LockUnavailable.to_string())?;
+        let vault = Vault::new(storage_path);
+        vault
+            .unlock(master_password)
+            .map_err(|error| error.to_string())?;
+        *slot = Some(vault);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Internal error".to_string())?
 }
 
-/// Закрывает сессию и блокирует хранилище
 #[tauri::command]
 async fn close_vault(state: State<'_, AppState>) -> Result<(), String> {
-    let vault = state
-        .vault
-        .lock()
-        .map_err(|_| "Storage lock is unavailable".to_string())?
-        .take();
-    if let Some(vault) = vault {
-        vault.lock().map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    let shared = state.vault.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        close_shared_vault(&shared).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Internal error".to_string())?
 }
 
 #[tauri::command]
 async fn list_services(
     state: State<'_, AppState>,
 ) -> Result<Vec<db::operations::ServiceSummary>, String> {
-    let vault = state.vault.lock().unwrap();
-
-    match vault.as_ref() {
-        Some(v) => v.list_services().map_err(|e| e.to_string()),
-        None => Err("Хранилище не открыто".to_string()),
-    }
+    with_vault(state, Vault::list_services).await
 }
 
-/// Добавляет новую запись
 #[tauri::command]
 async fn add_password(
     site: String,
@@ -157,45 +171,30 @@ async fn add_password(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
-    let vault = state.vault.lock().unwrap();
-
-    match vault.as_ref() {
-        Some(v) => v
-            .add_password(&site, &login, &password)
-            .map_err(|e| e.to_string()),
-        None => Err("Хранилище не открыто".to_string()),
-    }
+    with_vault(state, move |vault| {
+        vault.add_password(&site, &login, &password)
+    })
+    .await
 }
 
-/// Удаляет запись
 #[tauri::command]
 async fn delete_password(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let vault = state.vault.lock().unwrap();
-
-    match vault.as_ref() {
-        Some(v) => v.delete_password(id).map_err(|e| e.to_string()),
-        None => Err("Хранилище не открыто".to_string()),
-    }
+    with_vault(state, move |vault| vault.delete_password(id)).await
 }
 
-/// Получает пароль для записи
 #[tauri::command]
 async fn get_password(
     state: State<'_, AppState>,
     id: i64,
 ) -> Result<db::operations::PasswordEntry, String> {
-    let vault = state.vault.lock().unwrap();
-
-    match vault.as_ref() {
-        Some(vault) => vault.get_password(id).map_err(|e| e.to_string()),
-        None => Err("Хранилище не открыто".to_string()),
-    }
+    with_vault(state, move |vault| vault.get_password(id)).await
 }
+
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     let updater = app
         .updater()
-        .map_err(|e| format!("Не удалось инициализировать обновления: {}", e))?;
+        .map_err(|error| format!("Не удалось инициализировать обновления: {error}"))?;
 
     match updater.check().await {
         Ok(Some(update)) => Ok(Some(UpdateInfo {
@@ -203,49 +202,91 @@ async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, Strin
             body: update.body.clone(),
         })),
         Ok(None) => Ok(None),
-        Err(e) => Err(format!("Ошибка проверки обновлений: {}", e)),
+        Err(error) => Err(format!("Ошибка проверки обновлений: {error}")),
     }
 }
 
-/// Устанавливает обновление
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+async fn install_update(app: tauri::AppHandle, expected_version: String) -> Result<(), String> {
     let updater = app
         .updater()
-        .map_err(|e| format!("Не удалось инициализировать обновления: {}", e))?;
+        .map_err(|error| format!("Не удалось инициализировать обновления: {error}"))?;
 
     match updater.check().await {
-        Ok(Some(update)) => {
+        Ok(Some(update)) if update.version == expected_version => {
             update
-                .download_and_install(
-                    |chunk_length, content_length| {
-                        println!("Скачано: {} из {:?}", chunk_length, content_length);
-                    },
-                    || {
-                        println!("Скачивание завершено");
-                    },
-                )
+                .download_and_install(|_, _| {}, || {})
                 .await
-                .map_err(|e| format!("Ошибка установки: {}", e))?;
+                .map_err(|error| format!("Ошибка установки: {error}"))?;
 
             #[cfg(not(target_os = "windows"))]
             app.restart();
 
             Ok(())
         }
+        Ok(Some(_)) => Err("Доступная версия изменилась. Повторите проверку.".to_string()),
         Ok(None) => Err("Нет доступных обновлений".to_string()),
-        Err(e) => Err(format!("Ошибка проверки обновлений: {}", e)),
+        Err(error) => Err(format!("Ошибка проверки обновлений: {error}")),
     }
 }
 
-/// Возвращает тип операционной системы («windows», «linux», «macos»)
 #[tauri::command]
-async fn get_os() -> Result<String, String> {
-    Ok(std::env::consts::OS.to_string())
+fn get_os() -> &'static str {
+    std::env::consts::OS
+}
+
+fn validate_new_master_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_MASTER_PASSWORD_CHARS {
+        return Err("Master password must contain at least 12 characters".to_string());
+    }
+    if password.len() > 1_024 {
+        return Err("Master password is too long".to_string());
+    }
+    Ok(())
+}
+
+async fn with_vault<T, F>(state: State<'_, AppState>, operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&Vault) -> db::Result<T> + Send + 'static,
+{
+    let shared = state.vault.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = shared
+            .lock()
+            .map_err(|_| VaultError::LockUnavailable.to_string())?;
+        let vault = slot
+            .as_ref()
+            .ok_or_else(|| VaultError::Locked.to_string())?;
+        operation(vault).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Internal error".to_string())?
+}
+
+fn close_shared_vault(shared: &SharedVault) -> db::Result<()> {
+    let vault = shared
+        .lock()
+        .map_err(|_| VaultError::LockUnavailable)?
+        .take();
+    if let Some(vault) = vault {
+        vault.lock()?;
+    }
+    Ok(())
+}
+
+fn lock_idle_vault(shared: &SharedVault) -> bool {
+    let Ok(slot) = shared.lock() else {
+        return false;
+    };
+    let Some(vault) = slot.as_ref() else {
+        return false;
+    };
+    vault.lock_if_idle().unwrap_or(false)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+pub fn run() -> Result<(), tauri::Error> {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
@@ -253,6 +294,26 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let shared = app.state::<AppState>().vault.clone();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(AUTO_LOCK_POLL_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    if lock_idle_vault(&shared) {
+                        let _ = app_handle.emit("vault-locked", ());
+                    }
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let shared = window.state::<AppState>().vault.clone();
+                let _ = close_shared_vault(&shared);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_settings,
             update_settings,
@@ -269,5 +330,4 @@ pub fn run() {
             delete_password
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
 }

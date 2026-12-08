@@ -9,6 +9,9 @@ use rusqlite::Connection;
 use secrecy::SecretBox as Secret;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub struct Vault {
     inner: Mutex<VaultInner>,
@@ -17,6 +20,7 @@ pub struct Vault {
 struct VaultInner {
     path: PathBuf,
     connection: Option<Connection>,
+    last_activity: Instant,
 }
 
 impl Vault {
@@ -25,6 +29,7 @@ impl Vault {
             inner: Mutex::new(VaultInner {
                 path: path.into(),
                 connection: None,
+                last_activity: Instant::now(),
             }),
         }
     }
@@ -41,6 +46,7 @@ impl Vault {
 
         let connection = connection::open_existing_storage(&inner.path, master_password)?;
         inner.connection = Some(connection);
+        inner.last_activity = Instant::now();
         Ok(())
     }
 
@@ -49,28 +55,46 @@ impl Vault {
         Ok(())
     }
 
+    pub fn lock_if_idle(&self) -> Result<bool> {
+        let mut inner = self.inner()?;
+        if inner.connection.is_some() && inner.last_activity.elapsed() >= IDLE_TIMEOUT {
+            inner.connection = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn with_connection<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut inner = self.inner()?;
+        if inner.last_activity.elapsed() >= IDLE_TIMEOUT {
+            inner.connection = None;
+            return Err(VaultError::Locked);
+        }
+
+        let result = {
+            let connection = inner.connection.as_ref().ok_or(VaultError::Locked)?;
+            operation(connection)
+        };
+        inner.last_activity = Instant::now();
+        result
+    }
+
     pub fn list_services(&self) -> Result<Vec<operations::ServiceSummary>> {
-        let inner = self.inner()?;
-        let connection = inner.connection.as_ref().ok_or(VaultError::Locked)?;
-        operations::list_services(connection)
+        self.with_connection(operations::list_services)
     }
 
     pub fn get_password(&self, id: i64) -> Result<operations::PasswordEntry> {
-        let inner = self.inner()?;
-        let connection = inner.connection.as_ref().ok_or(VaultError::Locked)?;
-        operations::get_password(connection, id)
+        self.with_connection(|connection| operations::get_password(connection, id))
     }
 
     pub fn add_password(&self, site: &str, login: &str, password: &str) -> Result<i64> {
-        let inner = self.inner()?;
-        let connection = inner.connection.as_ref().ok_or(VaultError::Locked)?;
-        operations::add_password(connection, site, login, password)
+        self.with_connection(|connection| {
+            operations::add_password(connection, site, login, password)
+        })
     }
 
     pub fn delete_password(&self, id: i64) -> Result<()> {
-        let inner = self.inner()?;
-        let connection = inner.connection.as_ref().ok_or(VaultError::Locked)?;
-        operations::delete_password(connection, id)
+        self.with_connection(|connection| operations::delete_password(connection, id))
     }
 }
 

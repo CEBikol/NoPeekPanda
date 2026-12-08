@@ -24,6 +24,7 @@ zeroize = "1.8.1"
 secrecy = "0.10.3"
 anyhow = "1.0.105"
 thiserror = "2"
+tempfile = "3.21.0"
 rusqlite = { version = "0.43.0", features = [
     "bundled",
     "bundled-sqlcipher-vendored-openssl",
