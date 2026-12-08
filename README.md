@@ -88,6 +88,19 @@ npm run tauri dev
 npm run tauri build
 ```
 
+## ✅ Проверки
+
+```bash
+npm run check
+npm run build
+npm audit
+cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+Тесты создают реальные временные SQLCipher-хранилища и проверяют шифрование, миграцию legacy-формата, повреждённые данные, неверный мастер-пароль, блокировку по бездействию и очистку секретных строк. Те же проверки запускаются в GitHub Actions для push и pull request.
+
 ## 📄 Лицензия
 
 Проект распространяется под двойной лицензией:
