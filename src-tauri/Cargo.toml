@@ -1,6 +1,6 @@
 [package]
 name = "nopeekpanda"
-version = "0.2.0-1"
+version = "0.2.0-2"
 description = "Password manager"
 authors = ["CEBikol"]
 edition = "2024"

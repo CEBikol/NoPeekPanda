@@ -23,6 +23,7 @@
     let updateInfo: UpdateInfo | null = null;
     let showUpdateModal = false;
     let isUpdating = false;
+    let isCheckingUpdate = false;
     let isWindows = false;
 
     onMount(async () => {
@@ -86,11 +87,14 @@
     }
 
     async function checkForUpdate() {
+        isCheckingUpdate = true;
         try {
             updateInfo = await invoke<UpdateInfo | null>("check_update");
             showUpdateModal = true;
         } catch (reason) {
             alert(`Ошибка проверки: ${errorText(reason)}`);
+        } finally {
+            isCheckingUpdate = false;
         }
     }
 
@@ -128,17 +132,18 @@
     {:else}
         <div class="settings-form">
             <div class="action-buttons">
-                <button 
-                    on:click={checkForUpdate} 
-                    title="Проверить обновления"
-                    class="action-btn"
+                <button
+                    on:click={checkForUpdate}
+                    class="update-check-btn"
+                    disabled={isCheckingUpdate || isUpdating}
                     aria-label="Проверить обновления"
                 >
-                    <img 
-                    src={SearchIcon}
-                    alt="Проверить обновления" 
-                    class="icon action-btn"
-                    />
+                    {#if isCheckingUpdate}
+                        <span class="update-spinner" aria-hidden="true"></span>
+                    {:else}
+                        <img src={SearchIcon} alt="" class="icon" />
+                    {/if}
+                    <span>{isCheckingUpdate ? "Проверяем..." : "Проверить обновления"}</span>
                 </button>
             </div>
 
@@ -409,29 +414,64 @@
         padding: 0.5rem;
     }
 
-    /* Единый стиль для всех кнопок в блоке */
-    .action-btn {
-        background: none;
-        border: 1px solid var(--ctp-surface0);
-        border-radius: 8px;
-        width: 40px;
-        height: 40px;
-        padding: 0.4rem;
-        cursor: pointer;
-        display: flex;
+    .update-check-btn {
+        display: inline-flex;
         align-items: center;
         justify-content: center;
-        transition: all 0.2s ease;
-        position: relative;
+        gap: 0.65rem;
+        min-width: 230px;
+        min-height: 46px;
+        padding: 0.75rem 1.25rem;
+        color: var(--ctp-base);
+        background: linear-gradient(135deg, var(--ctp-blue), var(--ctp-lavender));
+        border: none;
+        border-radius: 10px;
+        box-shadow: 0 6px 18px color-mix(in srgb, var(--ctp-blue) 24%, transparent);
+        cursor: pointer;
+        font-family: inherit;
+        font-size: 0.95rem;
+        font-weight: 600;
+        transition: transform 0.18s ease, box-shadow 0.18s ease, filter 0.18s ease;
     }
 
-    .action-btn:hover {
-        background-color: var(--ctp-surface2);
-        transform: translateY(-1px);
+    .update-check-btn:hover:not(:disabled) {
+        transform: translateY(-2px);
+        box-shadow: 0 9px 24px color-mix(in srgb, var(--ctp-blue) 32%, transparent);
+        filter: brightness(1.06);
     }
 
-    .action-btn:active {
+    .update-check-btn:active:not(:disabled) {
         transform: translateY(0);
+    }
+
+    .update-check-btn:focus-visible {
+        outline: 3px solid color-mix(in srgb, var(--ctp-blue) 35%, transparent);
+        outline-offset: 3px;
+    }
+
+    .update-check-btn:disabled {
+        cursor: wait;
+        filter: saturate(0.7);
+        opacity: 0.75;
+    }
+
+    .update-check-btn .icon {
+        width: 20px;
+        height: 20px;
+        filter: none;
+    }
+
+    .update-spinner {
+        width: 18px;
+        height: 18px;
+        border: 2px solid color-mix(in srgb, var(--ctp-base) 35%, transparent);
+        border-top-color: var(--ctp-base);
+        border-radius: 50%;
+        animation: update-spin 0.8s linear infinite;
+    }
+
+    @keyframes update-spin {
+        to { transform: rotate(360deg); }
     }
 
 </style>

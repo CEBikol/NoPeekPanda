@@ -10,6 +10,7 @@ use tauri_plugin_updater::UpdaterExt;
 use zeroize::Zeroizing;
 
 mod db;
+mod search;
 pub mod utils;
 
 use utils::settings;
@@ -165,6 +166,21 @@ async fn list_services(
     state: State<'_, AppState>,
 ) -> Result<Vec<db::operations::ServiceSummary>, String> {
     with_vault(state, Vault::list_services).await
+}
+
+#[tauri::command]
+async fn search_services(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<db::operations::ServiceSummary>, String> {
+    if query.len() > 256 {
+        return Err("Search query is too long".to_string());
+    }
+    with_vault(state, move |vault| {
+        let services = vault.list_services()?;
+        Ok(search::filter_services(services, &query))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -373,6 +389,7 @@ pub fn run() -> Result<(), tauri::Error> {
             open_vault,
             close_vault,
             list_services,
+            search_services,
             check_update,
             install_update,
             get_os,

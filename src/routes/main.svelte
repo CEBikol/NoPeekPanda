@@ -9,6 +9,7 @@
     const SiteIcon = "/icons/site.png";
     const AddIcon = "/icons/add.png";
     const RefreshIcon = "/icons/refresh.png";
+    const SearchIcon = "/icons/search.png";
     const OtpIcon = "/icons/otp.png";
     const PasswordIcon = "/icons/password.png";
 
@@ -46,6 +47,11 @@
     let activeSection: "passwords" | "totp" = "passwords";
     let showAddModal = false;
     let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+    let searchQuery = "";
+    let searchTimer: ReturnType<typeof setTimeout> | undefined;
+    let searchVersion = 0;
+    let isSearching = false;
+    let totalServices = 0;
 
     onMount(async () => {
         await loadServices();
@@ -54,6 +60,8 @@
     onDestroy(() => {
         clearViewingPasswords();
         if (copiedTimer) clearTimeout(copiedTimer);
+        if (searchTimer) clearTimeout(searchTimer);
+        searchVersion += 1;
         newPassword = "";
     });
 
@@ -72,15 +80,35 @@
     }
 
     async function loadServices() {
+        const request = ++searchVersion;
+        isLoading = true;
+        isSearching = true;
+        const query = searchQuery.trim();
+
         try {
-            isLoading = true;
-            services = await invoke<ServiceSummary[]>("list_services");
+            const result = query
+                ? await invoke<ServiceSummary[]>("search_services", { query })
+                : await invoke<ServiceSummary[]>("list_services");
+            if (request !== searchVersion) return;
+
+            services = result;
+            if (!query) totalServices = result.length;
             error = "";
         } catch (reason) {
-            await handleVaultError(reason, "Не удалось загрузить список сервисов");
+            if (request === searchVersion) {
+                await handleVaultError(reason, "Не удалось загрузить список сервисов");
+            }
         } finally {
-            isLoading = false;
+            if (request === searchVersion) {
+                isLoading = false;
+                isSearching = false;
+            }
         }
+    }
+
+    function scheduleSearch() {
+        if (searchTimer) clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => void loadServices(), 200);
     }
 
     async function copySite(site: string) {
@@ -192,6 +220,7 @@
         try {
             addingPassword = true;
             await invoke("add_password", { site, login, password: newPassword });
+            totalServices += 1;
             newPassword = "";
             showNewPassword = false;
             await loadServices();
@@ -214,6 +243,7 @@
 
         try {
             await invoke("delete_password", { id: service.id });
+            totalServices = Math.max(0, totalServices - 1);
             services = services.filter((entry) => entry.id !== service.id);
             removeViewingPassword(service.id);
             error = "";
@@ -286,7 +316,7 @@
             
             <div class="sidebar-footer">
                 <div class="stats">
-                    <span class="stat-count">{services.length}</span>
+                    <span class="stat-count">{totalServices}</span>
                     <span>сервисов</span>
                 </div>
             </div>
@@ -297,6 +327,33 @@
                 <div class="content-header">
                     <h2>Сохраненные пароли</h2>
                     <div class="content-actions">
+                        <div class="search-field">
+                            <img src={SearchIcon} alt="" class="icon search-icon" />
+                            <input
+                                type="search"
+                                bind:value={searchQuery}
+                                on:input={scheduleSearch}
+                                maxlength="256"
+                                autocomplete="off"
+                                spellcheck="false"
+                                placeholder="Сайт или логин"
+                                aria-label="Поиск по сайту или логину"
+                            />
+                            {#if isSearching}
+                                <div class="spinner small-spinner"></div>
+                            {/if}
+                            {#if searchQuery}
+                                <button
+                                    type="button"
+                                    class="search-clear"
+                                    aria-label="Очистить поиск"
+                                    on:click={() => { searchQuery = ""; scheduleSearch(); }}
+                                >×</button>
+                            {/if}
+                        </div>
+                        {#if searchQuery.trim()}
+                            <span class="search-results">{services.length} из {totalServices}</span>
+                        {/if}
                         <button 
                             on:click={loadServices} 
                             class="icon-btn refresh-btn"
@@ -323,6 +380,14 @@
                             <span class="add-text">Добавить пароль</span>
                         </div>
                     </div>
+
+                    {#if searchQuery.trim() && services.length === 0}
+                        <div class="empty-search">
+                            <img src={SearchIcon} alt="" class="icon" />
+                            <p>По запросу «{searchQuery.trim()}» ничего не найдено</p>
+                            <span>Измените запрос или очистите поиск</span>
+                        </div>
+                    {/if}
 
                     <!-- Карточки существующих сервисов -->
                     {#each services as service}
@@ -704,7 +769,106 @@
 
     .content-actions {
         display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        flex-wrap: wrap;
         gap: 0.5rem;
+    }
+
+    .search-field {
+        position: relative;
+        display: flex;
+        align-items: center;
+        width: min(32vw, 320px);
+        min-width: 220px;
+    }
+
+    .search-field input {
+        width: 100%;
+        padding: 0.65rem 4rem 0.65rem 2.4rem;
+        color: var(--ctp-text);
+        background: var(--ctp-surface0);
+        border: 1px solid var(--ctp-overlay0);
+        border-radius: 8px;
+        outline: none;
+        font: inherit;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .search-field input:focus {
+        border-color: var(--ctp-blue);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ctp-blue) 18%, transparent);
+    }
+
+    .search-icon {
+        position: absolute;
+        left: 0.75rem;
+        pointer-events: none;
+        opacity: 0.75;
+    }
+
+    .search-field .small-spinner {
+        position: absolute;
+        right: 2rem;
+    }
+
+    .search-clear {
+        position: absolute;
+        right: 0.4rem;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        color: var(--ctp-subtext1);
+        background: var(--ctp-surface1);
+        border: none;
+        border-radius: 5px;
+        cursor: pointer;
+        font-size: 1.1rem;
+        line-height: 1;
+    }
+
+    .search-clear:hover {
+        color: var(--ctp-text);
+        background: var(--ctp-surface2);
+    }
+
+    .search-results {
+        color: var(--ctp-subtext0);
+        font-size: 0.85rem;
+        white-space: nowrap;
+    }
+
+    .empty-search {
+        grid-column: 1 / -1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 3rem 1.5rem;
+        color: var(--ctp-subtext0);
+        background: var(--ctp-mantle);
+        border: 1px dashed var(--ctp-overlay0);
+        border-radius: 12px;
+        text-align: center;
+    }
+
+    .empty-search .icon {
+        width: 32px;
+        height: 32px;
+        opacity: 0.6;
+    }
+
+    .empty-search p {
+        margin: 0;
+        color: var(--ctp-text);
+        font-weight: 500;
+    }
+
+    .empty-search span {
+        font-size: 0.9rem;
     }
 
     /* Cards Grid */
@@ -1391,6 +1555,23 @@
             filter: brightness(1);
         }
         
+        .content-header {
+            align-items: flex-start;
+            flex-direction: column;
+            gap: 1rem;
+        }
+
+        .content-actions {
+            width: 100%;
+            justify-content: flex-start;
+        }
+
+        .search-field {
+            flex: 1;
+            width: 100%;
+            min-width: 0;
+        }
+
         .cards-grid {
             grid-template-columns: 1fr;
         }
