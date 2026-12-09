@@ -1,6 +1,7 @@
 <script lang="ts">
     import { invoke } from "@tauri-apps/api/core";
     import { onDestroy, onMount } from "svelte";
+    import Settings from "./settings.svelte";
 
     const ShowIcon = "/icons/visible.png";
     const HideIcon = "/icons/hide.png";
@@ -10,6 +11,7 @@
     const AddIcon = "/icons/add.png";
     const RefreshIcon = "/icons/refresh.png";
     const SearchIcon = "/icons/search.png";
+    const SettingsIcon = "/icons/settings.png";
     const OtpIcon = "/icons/otp.png";
     const PasswordIcon = "/icons/password.png";
 
@@ -52,6 +54,7 @@
     let searchVersion = 0;
     let isSearching = false;
     let totalServices = 0;
+    let showSettings = false;
 
     onMount(async () => {
         await loadServices();
@@ -109,6 +112,15 @@
     function scheduleSearch() {
         if (searchTimer) clearTimeout(searchTimer);
         searchTimer = setTimeout(() => void loadServices(), 200);
+    }
+
+    function openSettings() {
+        clearViewingPasswords();
+        showSettings = true;
+    }
+
+    function closeSettings() {
+        showSettings = false;
     }
 
     async function copySite(site: string) {
@@ -265,10 +277,17 @@
 
 
 
+{#if showSettings}
+    <Settings onBack={closeSettings} />
+{:else}
 <div class="main-interface">
     <header>
         <h1>Мое хранилище</h1>
         <div class="header-actions">
+            <button on:click={openSettings} class="settings-open-btn" title="Настройки">
+                <img src={SettingsIcon} alt="" class="icon" />
+                <span>Настройки</span>
+            </button>
             <span class="file-indicator">Файл: {selectedFile}</span>
             <button on:click={onLogout} class="logout-btn">Выйти</button>
         </div>
@@ -484,6 +503,7 @@
         </main>
     </div>
 </div>
+{/if}
 
 {#if showAddModal}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -640,6 +660,24 @@
         display: flex;
         align-items: center;
         gap: 1rem;
+    }
+
+    .settings-open-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.55rem 0.9rem;
+        color: var(--ctp-text);
+        background: var(--ctp-surface0);
+        border: 1px solid var(--ctp-overlay0);
+        border-radius: 8px;
+        cursor: pointer;
+        font-family: inherit;
+        font-size: 0.9rem;
+    }
+
+    .settings-open-btn:hover {
+        background: var(--ctp-surface1);
     }
 
     .file-indicator {
