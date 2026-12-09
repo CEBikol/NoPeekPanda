@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub struct Vault {
