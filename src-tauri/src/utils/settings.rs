@@ -6,10 +6,21 @@ use std::io::Write;
 use std::path::PathBuf;
 use tempfile::NamedTempFile;
 
+pub const DEFAULT_AUTO_LOCK_SECONDS: u64 = 300;
+pub const DEFAULT_CLIPBOARD_CLEAR_SECONDS: u64 = 30;
+pub const MIN_AUTO_LOCK_SECONDS: u64 = 30;
+pub const MAX_AUTO_LOCK_SECONDS: u64 = 3_600;
+pub const MIN_CLIPBOARD_CLEAR_SECONDS: u64 = 5;
+pub const MAX_CLIPBOARD_CLEAR_SECONDS: u64 = 600;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppSettings {
     pub vault_folder_path: String,
     pub theme: String,
+    #[serde(default = "default_auto_lock_seconds")]
+    pub auto_lock_seconds: u64,
+    #[serde(default = "default_clipboard_clear_seconds")]
+    pub clipboard_clear_seconds: u64,
 }
 
 impl Default for AppSettings {
@@ -17,6 +28,8 @@ impl Default for AppSettings {
         Self {
             vault_folder_path: String::new(),
             theme: "mocha".to_string(),
+            auto_lock_seconds: DEFAULT_AUTO_LOCK_SECONDS,
+            clipboard_clear_seconds: DEFAULT_CLIPBOARD_CLEAR_SECONDS,
         }
     }
 }
@@ -62,5 +75,60 @@ impl AppSettings {
             .persist(&config_path)
             .context("Failed to replace application settings")?;
         Ok(())
+    }
+}
+
+const fn default_auto_lock_seconds() -> u64 {
+    DEFAULT_AUTO_LOCK_SECONDS
+}
+
+const fn default_clipboard_clear_seconds() -> u64 {
+    DEFAULT_CLIPBOARD_CLEAR_SECONDS
+}
+
+pub fn validate_timeouts(
+    auto_lock_seconds: u64,
+    clipboard_clear_seconds: u64,
+) -> Result<(), String> {
+    if !(MIN_AUTO_LOCK_SECONDS..=MAX_AUTO_LOCK_SECONDS).contains(&auto_lock_seconds) {
+        return Err(format!(
+            "Auto-lock timeout must be between {MIN_AUTO_LOCK_SECONDS} and {MAX_AUTO_LOCK_SECONDS} seconds"
+        ));
+    }
+    if !(MIN_CLIPBOARD_CLEAR_SECONDS..=MAX_CLIPBOARD_CLEAR_SECONDS)
+        .contains(&clipboard_clear_seconds)
+    {
+        return Err(format!(
+            "Clipboard timeout must be between {MIN_CLIPBOARD_CLEAR_SECONDS} and {MAX_CLIPBOARD_CLEAR_SECONDS} seconds"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_use_default_timeouts() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"vault_folder_path":"/vaults","theme":"mocha"}"#)
+                .expect("legacy settings should deserialize");
+
+        assert_eq!(settings.auto_lock_seconds, DEFAULT_AUTO_LOCK_SECONDS);
+        assert_eq!(
+            settings.clipboard_clear_seconds,
+            DEFAULT_CLIPBOARD_CLEAR_SECONDS
+        );
+    }
+
+    #[test]
+    fn timeout_validation_enforces_bounds() {
+        assert!(validate_timeouts(MIN_AUTO_LOCK_SECONDS, MIN_CLIPBOARD_CLEAR_SECONDS).is_ok());
+        assert!(validate_timeouts(MAX_AUTO_LOCK_SECONDS, MAX_CLIPBOARD_CLEAR_SECONDS).is_ok());
+        assert!(validate_timeouts(MIN_AUTO_LOCK_SECONDS - 1, MIN_CLIPBOARD_CLEAR_SECONDS).is_err());
+        assert!(validate_timeouts(MIN_AUTO_LOCK_SECONDS, MIN_CLIPBOARD_CLEAR_SECONDS - 1).is_err());
+        assert!(validate_timeouts(MAX_AUTO_LOCK_SECONDS + 1, MAX_CLIPBOARD_CLEAR_SECONDS).is_err());
+        assert!(validate_timeouts(MAX_AUTO_LOCK_SECONDS, MAX_CLIPBOARD_CLEAR_SECONDS + 1).is_err());
     }
 }

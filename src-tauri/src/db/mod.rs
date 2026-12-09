@@ -21,15 +21,17 @@ struct VaultInner {
     path: PathBuf,
     connection: Option<Connection>,
     last_activity: Instant,
+    idle_timeout: Duration,
 }
 
 impl Vault {
-    pub fn new<P: Into<PathBuf>>(path: P) -> Self {
+    pub fn new<P: Into<PathBuf>>(path: P, idle_timeout: Duration) -> Self {
         Self {
             inner: Mutex::new(VaultInner {
                 path: path.into(),
                 connection: None,
                 last_activity: Instant::now(),
+                idle_timeout,
             }),
         }
     }
@@ -55,9 +57,16 @@ impl Vault {
         Ok(())
     }
 
+    pub fn set_idle_timeout(&self, timeout: Duration) -> Result<()> {
+        let mut inner = self.inner()?;
+        inner.idle_timeout = timeout;
+        inner.last_activity = Instant::now();
+        Ok(())
+    }
+
     pub fn lock_if_idle(&self) -> Result<bool> {
         let mut inner = self.inner()?;
-        if inner.connection.is_some() && inner.last_activity.elapsed() >= IDLE_TIMEOUT {
+        if inner.connection.is_some() && inner.last_activity.elapsed() >= inner.idle_timeout {
             inner.connection = None;
             return Ok(true);
         }
@@ -66,7 +75,7 @@ impl Vault {
 
     fn with_connection<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut inner = self.inner()?;
-        if inner.last_activity.elapsed() >= IDLE_TIMEOUT {
+        if inner.last_activity.elapsed() >= inner.idle_timeout {
             inner.connection = None;
             return Err(VaultError::Locked);
         }
@@ -77,6 +86,10 @@ impl Vault {
         };
         inner.last_activity = Instant::now();
         result
+    }
+
+    pub fn touch(&self) -> Result<()> {
+        self.with_connection(|_| Ok(()))
     }
 
     pub fn list_services(&self) -> Result<Vec<operations::ServiceSummary>> {
@@ -109,10 +122,11 @@ impl Drop for Vault {
 pub fn create_new_vault<P: Into<PathBuf>>(
     path: P,
     master_password: Secret<String>,
+    idle_timeout: Duration,
 ) -> Result<Vault> {
     let path = path.into();
     connection::create_new_storage(&path, master_password)?;
-    Ok(Vault::new(path))
+    Ok(Vault::new(path, idle_timeout))
 }
 
 #[cfg(test)]
@@ -127,7 +141,11 @@ mod tests {
     fn lock_closes_access_to_the_connection() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("lock.db");
-        let vault = create_new_vault(path.as_path(), secret("correct horse battery staple"))?;
+        let vault = create_new_vault(
+            path.as_path(),
+            secret("correct horse battery staple"),
+            IDLE_TIMEOUT,
+        )?;
         vault.unlock(secret("correct horse battery staple"))?;
         vault.add_password("example.com", "user", "secret")?;
         assert_eq!(vault.list_services()?.len(), 1);
@@ -145,7 +163,11 @@ mod tests {
     fn idle_vault_is_locked_and_rejects_operations() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("idle.db");
-        let vault = create_new_vault(path.as_path(), secret("correct horse battery staple"))?;
+        let vault = create_new_vault(
+            path.as_path(),
+            secret("correct horse battery staple"),
+            IDLE_TIMEOUT,
+        )?;
         vault.unlock(secret("correct horse battery staple"))?;
         vault.inner()?.last_activity = Instant::now() - IDLE_TIMEOUT;
 

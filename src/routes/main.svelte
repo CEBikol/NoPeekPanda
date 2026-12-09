@@ -55,15 +55,27 @@
     let isSearching = false;
     let totalServices = 0;
     let showSettings = false;
+    let autoLockSeconds = 300;
+    let clipboardClearSeconds = 30;
+    let remainingLockSeconds = 300;
+    let lockTimer: ReturnType<typeof setInterval> | undefined;
+    let lastTouchSent = 0;
+    let clipboardSeconds: number | null = null;
+    let clipboardTimer: ReturnType<typeof setInterval> | undefined;
 
     onMount(async () => {
-        await loadServices();
+        await Promise.all([loadServices(), loadTimeoutSettings()]);
+        lockTimer = setInterval(() => {
+            remainingLockSeconds = Math.max(0, remainingLockSeconds - 1);
+        }, 1000);
     });
 
     onDestroy(() => {
         clearViewingPasswords();
         if (copiedTimer) clearTimeout(copiedTimer);
         if (searchTimer) clearTimeout(searchTimer);
+        if (lockTimer) clearInterval(lockTimer);
+        if (clipboardTimer) clearInterval(clipboardTimer);
         searchVersion += 1;
         newPassword = "";
     });
@@ -80,6 +92,55 @@
             return;
         }
         error = fallback;
+    }
+
+    async function loadTimeoutSettings() {
+        try {
+            const settings = await invoke<{
+                auto_lock_seconds?: number;
+                clipboard_clear_seconds?: number;
+            }>("get_settings");
+            autoLockSeconds = settings.auto_lock_seconds ?? 300;
+            clipboardClearSeconds = settings.clipboard_clear_seconds ?? 30;
+            remainingLockSeconds = autoLockSeconds;
+        } catch {
+            autoLockSeconds = 300;
+            clipboardClearSeconds = 30;
+        }
+    }
+
+    function handleUserActivity() {
+        remainingLockSeconds = autoLockSeconds;
+        const now = Date.now();
+        if (now - lastTouchSent >= 15_000) {
+            lastTouchSent = now;
+            void invoke("touch_vault").catch(() => {});
+        }
+    }
+
+    function formatCountdown(seconds: number): string {
+        const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
+        const remainder = (seconds % 60).toString().padStart(2, "0");
+        return `${minutes}:${remainder}`;
+    }
+
+    function stopClipboardCountdown() {
+        if (clipboardTimer) clearInterval(clipboardTimer);
+        clipboardTimer = undefined;
+        clipboardSeconds = null;
+    }
+
+    function startClipboardCountdown() {
+        stopClipboardCountdown();
+        clipboardSeconds = clipboardClearSeconds;
+        clipboardTimer = setInterval(() => {
+            if (clipboardSeconds === null || clipboardSeconds <= 1) {
+                stopClipboardCountdown();
+                copied = "";
+            } else {
+                clipboardSeconds -= 1;
+            }
+        }, 1000);
     }
 
     async function loadServices() {
@@ -119,7 +180,8 @@
         showSettings = true;
     }
 
-    function closeSettings() {
+    async function closeSettings() {
+        await loadTimeoutSettings();
         showSettings = false;
     }
 
@@ -200,6 +262,7 @@
     }
 
     async function copyToClipboard(text: string, type = "") {
+        stopClipboardCountdown();
         try {
             await navigator.clipboard.writeText(text);
             copied = type ? `${type} скопирован в буфер обмена` : "Текст скопирован";
@@ -213,9 +276,8 @@
     async function copyPasswordDirect(service: ServiceSummary) {
         try {
             await invoke("copy_password", { id: service.id });
-            copied = "Пароль скопирован; буфер будет очищен через 30 секунд";
-            if (copiedTimer) clearTimeout(copiedTimer);
-            copiedTimer = setTimeout(() => copied = "", 3_000);
+            copied = "Буфер очистится через";
+            startClipboardCountdown();
         } catch (reason) {
             await handleVaultError(reason, "Не удалось скопировать пароль");
         }
@@ -277,6 +339,8 @@
 
 
 
+<svelte:window on:click={handleUserActivity} on:keydown={handleUserActivity} />
+
 {#if showSettings}
     <Settings onBack={closeSettings} />
 {:else}
@@ -284,6 +348,9 @@
     <header>
         <h1>Мое хранилище</h1>
         <div class="header-actions">
+            <span class="lock-timer" title="Время до автоматической блокировки">
+                До блокировки: {formatCountdown(remainingLockSeconds)}
+            </span>
             <button on:click={openSettings} class="settings-open-btn" title="Настройки">
                 <img src={SettingsIcon} alt="" class="icon" />
                 <span>Настройки</span>
@@ -305,7 +372,7 @@
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="global-copied" on:click={() => copied = ''}>
-            {copied}
+            {copied}{#if clipboardSeconds !== null} {clipboardSeconds} с{/if}
         </div>
     {/if}
 
@@ -658,8 +725,21 @@
 
     .header-actions {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 1rem;
+        justify-content: flex-end;
+        gap: 0.75rem;
+    }
+
+    .lock-timer {
+        padding: 0.45rem 0.75rem;
+        color: var(--ctp-subtext1);
+        background: var(--ctp-surface0);
+        border: 1px solid var(--ctp-overlay0);
+        border-radius: 8px;
+        font-family: monospace;
+        font-size: 0.85rem;
+        white-space: nowrap;
     }
 
     .settings-open-btn {

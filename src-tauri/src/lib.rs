@@ -17,7 +17,6 @@ use utils::settings;
 
 const MIN_MASTER_PASSWORD_CHARS: usize = 12;
 const AUTO_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(30);
-const CLIPBOARD_CLEAR_DELAY: Duration = Duration::from_secs(30);
 
 struct AppState {
     vault: Arc<Mutex<Option<Vault>>>,
@@ -37,18 +36,38 @@ async fn get_settings() -> Result<settings::AppSettings, String> {
 }
 
 #[tauri::command]
-async fn update_settings(theme: String, vault_folder_path: String) -> Result<(), String> {
+async fn update_settings(
+    theme: String,
+    vault_folder_path: String,
+    auto_lock_seconds: u64,
+    clipboard_clear_seconds: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     if !matches!(theme.as_str(), "latte" | "frappe" | "macchiato" | "mocha") {
         return Err("Invalid theme".to_string());
     }
+    settings::validate_timeouts(auto_lock_seconds, clipboard_clear_seconds)?;
 
     let mut settings =
         settings::AppSettings::load().map_err(|_| "Failed to load settings".to_string())?;
     settings.theme = theme;
     settings.vault_folder_path = vault_folder_path;
+    settings.auto_lock_seconds = auto_lock_seconds;
+    settings.clipboard_clear_seconds = clipboard_clear_seconds;
     settings
         .save()
-        .map_err(|_| "Failed to save settings".to_string())
+        .map_err(|_| "Failed to save settings".to_string())?;
+
+    let slot = state
+        .vault
+        .lock()
+        .map_err(|_| VaultError::LockUnavailable.to_string())?;
+    if let Some(vault) = slot.as_ref() {
+        vault
+            .set_idle_timeout(Duration::from_secs(auto_lock_seconds))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -66,12 +85,16 @@ async fn create_vault(storage_name: String, password: String) -> Result<(), Stri
         let vault_dir = PathBuf::from(&settings.vault_folder_path);
         let storage_path =
             db::storage_path(&vault_dir, &storage_name).map_err(|error| error.to_string())?;
-        db::create_new_vault(storage_path, password)
-            .map(|_| ())
-            .map_err(|error| match error {
-                VaultError::AlreadyExists => "Storage with this name already exists".to_string(),
-                _ => error.to_string(),
-            })
+        db::create_new_vault(
+            storage_path,
+            password,
+            Duration::from_secs(settings.auto_lock_seconds),
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            VaultError::AlreadyExists => "Storage with this name already exists".to_string(),
+            _ => error.to_string(),
+        })
     })
     .await
     .map_err(|_| "Internal error".to_string())?
@@ -140,7 +163,10 @@ async fn open_vault(
         let mut slot = shared
             .lock()
             .map_err(|_| VaultError::LockUnavailable.to_string())?;
-        let vault = Vault::new(storage_path);
+        let vault = Vault::new(
+            storage_path,
+            Duration::from_secs(settings.auto_lock_seconds),
+        );
         vault
             .unlock(master_password)
             .map_err(|error| error.to_string())?;
@@ -181,6 +207,11 @@ async fn search_services(
         Ok(search::filter_services(services, &query))
     })
     .await
+}
+
+#[tauri::command]
+async fn touch_vault(state: State<'_, AppState>) -> Result<(), String> {
+    with_vault(state, Vault::touch).await
 }
 
 #[tauri::command]
@@ -235,8 +266,12 @@ async fn copy_password(
         .await
         .map_err(|_| "Internal error".to_string())??;
 
+    let clipboard_clear_seconds = settings::AppSettings::load()
+        .map_err(|_| "Failed to load settings".to_string())?
+        .clipboard_clear_seconds;
+
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(CLIPBOARD_CLEAR_DELAY).await;
+        tokio::time::sleep(Duration::from_secs(clipboard_clear_seconds)).await;
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let Ok(current) = app.clipboard().read_text() else {
                 return;
@@ -390,6 +425,7 @@ pub fn run() -> Result<(), tauri::Error> {
             close_vault,
             list_services,
             search_services,
+            touch_vault,
             check_update,
             install_update,
             get_os,

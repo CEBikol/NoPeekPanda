@@ -7,6 +7,8 @@
     interface AppSettings {
         theme?: string;
         vault_folder_path?: string;
+        auto_lock_seconds?: number;
+        clipboard_clear_seconds?: number;
     }
 
     interface UpdateInfo {
@@ -25,6 +27,8 @@
     let isUpdating = false;
     let isCheckingUpdate = false;
     let isWindows = false;
+    let autoLockSeconds = 300;
+    let clipboardClearSeconds = 30;
 
     onMount(async () => {
         await loadSettings();
@@ -47,6 +51,8 @@
             const settings = await invoke<AppSettings>("get_settings");
             theme = settings.theme ?? "mocha";
             vaultPath = settings.vault_folder_path ?? "";
+            autoLockSeconds = settings.auto_lock_seconds ?? 300;
+            clipboardClearSeconds = settings.clipboard_clear_seconds ?? 30;
             applyTheme(theme);
         } catch {
             alert("Не удалось загрузить настройки");
@@ -77,7 +83,12 @@
     async function saveSettings() {
         try {
             isLoading = true;
-            await invoke("update_settings", { theme, vaultFolderPath: vaultPath });
+            await invoke("update_settings", {
+                theme,
+                vaultFolderPath: vaultPath,
+                autoLockSeconds,
+                clipboardClearSeconds,
+            });
             await onBack();
         } catch {
             alert("Не удалось сохранить настройки");
@@ -176,6 +187,35 @@
                     </button>
                 </div>
             </div>
+            <div class="timeout-settings">
+                <div class="form-group">
+                    <label for="auto-lock-seconds">Автоблокировка, секунды:</label>
+                    <input
+                        id="auto-lock-seconds"
+                        type="number"
+                        bind:value={autoLockSeconds}
+                        min="30"
+                        max="3600"
+                        step="1"
+                        class="input-field"
+                    />
+                    <span class="field-hint">От 30 до 3600 секунд (5 минут по умолчанию)</span>
+                </div>
+
+                <div class="form-group">
+                    <label for="clipboard-clear-seconds">Очистка буфера, секунды:</label>
+                    <input
+                        id="clipboard-clear-seconds"
+                        type="number"
+                        bind:value={clipboardClearSeconds}
+                        min="5"
+                        max="600"
+                        step="1"
+                        class="input-field"
+                    />
+                    <span class="field-hint">От 5 до 600 секунд (30 секунд по умолчанию)</span>
+                </div>
+            </div>
             <button on:click={saveSettings} class="save-btn">Сохранить</button>
         </div>
     {/if}
@@ -268,6 +308,21 @@
         display: flex;
         flex-direction: column;
         gap: 0.5rem;
+    }
+
+    .timeout-settings {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 1rem;
+        padding: 1rem;
+        background: var(--ctp-mantle);
+        border: 1px solid var(--ctp-surface0);
+        border-radius: 10px;
+    }
+
+    .field-hint {
+        color: var(--ctp-subtext0);
+        font-size: 0.8rem;
     }
 
     label {
