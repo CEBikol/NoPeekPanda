@@ -108,6 +108,34 @@ body {
     -webkit-text-size-adjust: 100%;
 }
 
+button {
+    transition:
+        background-color 0.2s ease,
+        color 0.2s ease,
+        border-color 0.2s ease,
+        box-shadow 0.2s ease,
+        filter 0.2s ease,
+        transform 0.2s ease;
+}
+
+button:hover:not(:disabled) {
+    box-shadow:
+        0 0 0 1px color-mix(in srgb, var(--ctp-blue) 28%, transparent),
+        0 0 18px color-mix(in srgb, var(--ctp-blue) 24%, transparent);
+}
+
+button:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--ctp-blue) 75%, transparent);
+    outline-offset: 3px;
+    box-shadow:
+        0 0 0 1px color-mix(in srgb, var(--ctp-blue) 35%, transparent),
+        0 0 20px color-mix(in srgb, var(--ctp-blue) 32%, transparent);
+}
+
+button:active:not(:disabled) {
+    transform: translateY(0);
+}
+
 /* Базовые стили для иконок */
 .icon {
     width: 20px;
